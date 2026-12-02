@@ -184,6 +184,9 @@ pub struct SessionView {
     pub scan: SessionScanMatch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking: Option<SessionBlocking>,
+    /// 首个报文在原始 PCAP 中的帧序号（用于与 Wireshark tcp.stream 对齐校验）
+    #[serde(skip)]
+    pub first_frame_index: u64,
     /// 原始报文在解析结果中的下标（导出未阻断会话时使用）
     #[serde(skip)]
     pub packet_indices: Vec<usize>,
@@ -252,6 +255,8 @@ pub struct SessionRecord {
     pub s2c_byte_count: u64,
     pub first_ts: u64,
     pub last_ts: u64,
+    /// 首个报文在原始 PCAP 中的帧序号
+    pub first_frame_index: u64,
     pub max_payload: u32,
     pub min_payload: u32,
     /// 抓包完整性标志位（见 CAP_* 常量）
@@ -590,6 +595,7 @@ impl SessionRecord {
             s2c_byte_count: stats.server_to_client.byte_count,
             first_ts: view.capture.first_ts,
             last_ts: view.capture.last_ts,
+            first_frame_index: view.first_frame_index,
             max_payload: stats.max_packet_size,
             min_payload: stats.min_packet_size,
             capture_flags: flags,
@@ -826,6 +832,7 @@ impl SessionRecord {
         });
         SessionView {
             session_id: self.session_id,
+            first_frame_index: self.first_frame_index,
             legacy: crate::report::JsonStream {
                 flow_id,
                 five_tuple,
@@ -1212,6 +1219,7 @@ fn split_tcp_sessions(
     let mut saw_syn_ack = false;
     let mut syn_ack_ack: Option<u32> = None;
     let mut saw_fin_rst = false;
+    let mut saw_real_packet = false;
 
     for &index in indices {
         let packet = &packets[index];
@@ -1221,8 +1229,19 @@ fn split_tcp_sessions(
         let idle =
             idle_timeout_us > 0 && packet.timestamp.saturating_sub(last_ts) > idle_timeout_us;
         let mut start_new = false;
-        if !current.is_empty() {
-            if syn_only {
+        if packet.embedded {
+            // ICMP 错误报文内嵌的原始 TCP 头只用于把该 TCP 流纳入 tcp.stream 编号，
+            // 不参与 SYN/SYN-ACK 基准序号与 FIN/RST 切分（Wireshark 也只在
+            // 真实 TCP 报文上推进连接状态）。若上一段已经 FIN/RST，则内嵌报文
+            // 说明出现了新的连接，需要先切段。
+            if !current.is_empty() && saw_fin_rst {
+                start_new = true;
+            }
+        } else if !current.is_empty() {
+            if !saw_real_packet {
+                // 当前段只有 ICMP 内嵌报文：真实 TCP 报文直接续入同一 stream，
+                // 不因序号变化另开一段。
+            } else if syn_only {
                 if let Some(base) = initial_syn_seq {
                     let same_seq = packet.tcp_seq == Some(base);
                     // 与 Wireshark 的 base_seq 规则一致：同序号 SYN 是重传，
@@ -1244,6 +1263,10 @@ fn split_tcp_sessions(
                 // SYN-ACK 基准序号时，序号不同的新 SYN-ACK 视为端口复用/新会话。
                 if let Some(base) = syn_ack_seq {
                     start_new = packet.tcp_seq != Some(base) || saw_fin_rst || idle;
+                } else if saw_fin_rst || idle {
+                    // 上一段已经 FIN/RST，随后出现的 SYN-ACK 属于新连接（例如
+                    // 端口复用/扫描重试），即使当前段此前没有 SYN-ACK 基准也要切开。
+                    start_new = true;
                 }
             } else if idle {
                 start_new = true;
@@ -1256,31 +1279,39 @@ fn split_tcp_sessions(
             saw_syn_ack = false;
             syn_ack_ack = None;
             saw_fin_rst = false;
+            saw_real_packet = false;
         }
         if current.is_empty() {
-            if syn_only {
+            if syn_only && !packet.embedded {
                 initial_syn_seq = packet.tcp_seq;
             }
             syn_ack_seq = None;
             saw_syn_ack = false;
             syn_ack_ack = None;
             saw_fin_rst = false;
+            saw_real_packet = false;
         }
-        if syn_ack {
-            saw_syn_ack = true;
-            if syn_ack_seq.is_none() {
-                syn_ack_seq = packet.tcp_seq;
+        if !packet.embedded {
+            if syn_only && initial_syn_seq.is_none() {
+                initial_syn_seq = packet.tcp_seq;
             }
-            if syn_ack_ack.is_none() {
-                syn_ack_ack = packet.tcp_ack;
+            saw_real_packet = true;
+            if syn_ack {
+                saw_syn_ack = true;
+                if syn_ack_seq.is_none() {
+                    syn_ack_seq = packet.tcp_seq;
+                }
+                if syn_ack_ack.is_none() {
+                    syn_ack_ack = packet.tcp_ack;
+                }
             }
-        }
-        if flags.fin || flags.rst {
-            // 注意：扫描器/畸形探测可能发送 SYN+FIN/URG 组合（如 fw-scannner-mod.pcap
-            // 中 flags=0x2b 的重复探测）。同序号重复 SYN 应仍是同一 stream，
-            // 因此只有非 SYN 报文上的 FIN/RST 才视为会话已终止。
-            if !flags.syn {
-                saw_fin_rst = true;
+            if flags.fin || flags.rst {
+                // 注意：扫描器/畸形探测可能发送 SYN+FIN/URG 组合（如 fw-scannner-mod.pcap
+                // 中 flags=0x2b 的重复探测）。同序号重复 SYN 应仍是同一 stream，
+                // 因此只有非 SYN 报文上的 FIN/RST 才视为会话已终止。
+                if !flags.syn {
+                    saw_fin_rst = true;
+                }
             }
         }
         last_ts = packet.timestamp;
@@ -1815,6 +1846,7 @@ fn analyze_tcp_session(
 
     SessionView {
         session_id,
+        first_frame_index: refs.first().map(|packet| packet.frame_index).unwrap_or(0),
         legacy: crate::report::JsonStream {
             flow_id,
             five_tuple,
@@ -2416,6 +2448,7 @@ fn analyze_other_session(
     }
     SessionView {
         session_id,
+        first_frame_index: refs.first().map(|packet| packet.frame_index).unwrap_or(0),
         legacy: crate::report::JsonStream {
             flow_id: flow_key.to_string(),
             five_tuple,

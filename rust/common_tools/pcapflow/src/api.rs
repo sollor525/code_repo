@@ -313,6 +313,12 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
                 ) {
                     parse_errors += 1;
                 }
+                push_embedded_tcp(
+                    &mut parsed,
+                    raw.timestamp,
+                    raw_packet_count.saturating_sub(1),
+                    &raw.ip,
+                );
             }
         } else if !push_parsed_ip(
             &parser,
@@ -325,6 +331,13 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
             store_frames,
         ) {
             parse_errors += 1;
+        } else {
+            push_embedded_tcp(
+                &mut parsed,
+                timestamp,
+                raw_packet_count.saturating_sub(1),
+                ip,
+            );
         }
     }
     let reassembly = reassembler.finish();
@@ -341,6 +354,12 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
         ) {
             parse_errors += 1;
         }
+        push_embedded_tcp(
+            &mut parsed,
+            raw.timestamp,
+            raw_packet_count.saturating_sub(1),
+            &raw.ip,
+        );
     }
 
     // 按时间排序，保证后续状态机/扫描窗口看到有序报文
@@ -408,6 +427,143 @@ fn push_parsed_ip(
     };
     parsed.push((info, packet));
     true
+}
+
+/// 解析 ICMP/ICMPv6 错误报文中内嵌的原始 IP/TCP 头。
+///
+/// Wireshark 的 TCP dissector 会处理 ICMP error 内嵌的原始报文，并把它归入
+/// 对应的 `tcp.stream`；如果只看外层 IP 协议，这类 TCP 流会从编号中消失。
+fn push_embedded_tcp(
+    parsed: &mut Vec<(PacketInfo, Option<Packet>)>,
+    timestamp: u64,
+    frame_index: u64,
+    ip: &[u8],
+) {
+    let Some(embedded) = icmp_embedded_ip(ip) else {
+        return;
+    };
+    let Some(info) = parse_embedded_tcp(embedded, timestamp, frame_index) else {
+        return;
+    };
+    parsed.push((info, None));
+}
+
+fn icmp_embedded_ip(ip: &[u8]) -> Option<&[u8]> {
+    match ip.first().map(|byte| byte >> 4) {
+        Some(4) if ip.len() >= 28 => {
+            let ihl = ((ip[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || ip.len() < ihl + 8 || ip[9] != 1 {
+                return None;
+            }
+            let icmp_type = ip[ihl];
+            // ICMP 错误报文：目的不可达 / 源抑制 / 重定向 / 超时 / 参数问题。
+            if !matches!(icmp_type, 3 | 4 | 5 | 11 | 12) {
+                return None;
+            }
+            let embedded = &ip[ihl + 8..];
+            embedded
+                .first()
+                .map(|byte| byte >> 4 == 4)
+                .unwrap_or(false)
+                .then_some(embedded)
+        }
+        Some(6) if ip.len() >= 48 => {
+            if ip[6] != 58 {
+                return None;
+            }
+            let icmp_type = ip[40];
+            // ICMPv6 错误报文：目的不可达 / 包过大 / 超时 / 参数问题。
+            if !matches!(icmp_type, 1 | 2 | 3 | 4) {
+                return None;
+            }
+            let embedded = &ip[48..];
+            embedded
+                .first()
+                .map(|byte| byte >> 4 == 6)
+                .unwrap_or(false)
+                .then_some(embedded)
+        }
+        _ => None,
+    }
+}
+
+fn parse_embedded_tcp(embedded: &[u8], timestamp: u64, frame_index: u64) -> Option<PacketInfo> {
+    let (src_ip, dst_ip, tcp, total_len, ttl, ip_id) = match embedded.first().map(|byte| byte >> 4)
+    {
+        Some(4) if embedded.len() >= 20 => {
+            let ihl = ((embedded[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || embedded.len() < ihl + 4 || embedded[9] != 6 {
+                return None;
+            }
+            let src =
+                std::net::Ipv4Addr::new(embedded[12], embedded[13], embedded[14], embedded[15]);
+            let dst =
+                std::net::Ipv4Addr::new(embedded[16], embedded[17], embedded[18], embedded[19]);
+            let total = u16::from_be_bytes([embedded[2], embedded[3]]) as usize;
+            (
+                std::net::IpAddr::V4(src),
+                std::net::IpAddr::V4(dst),
+                &embedded[ihl..],
+                total,
+                Some(embedded[8]),
+                Some(u16::from_be_bytes([embedded[4], embedded[5]])),
+            )
+        }
+        Some(6) if embedded.len() >= 40 => {
+            if embedded[6] != 6 {
+                return None;
+            }
+            let src = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&embedded[8..24]).ok()?);
+            let dst = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&embedded[24..40]).ok()?);
+            let payload = u16::from_be_bytes([embedded[4], embedded[5]]) as usize;
+            (
+                std::net::IpAddr::V6(src),
+                std::net::IpAddr::V6(dst),
+                &embedded[40..],
+                40 + payload,
+                None,
+                None,
+            )
+        }
+        _ => return None,
+    };
+    if tcp.len() < 4 {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let tcp_header_len = if tcp.len() >= 13 {
+        ((tcp[12] >> 4) as usize) * 4
+    } else {
+        20
+    };
+    let ip_header_len = match embedded.first().map(|byte| byte >> 4) {
+        Some(4) => ((embedded[0] & 0x0f) as usize) * 4,
+        Some(6) => 40,
+        _ => 0,
+    };
+    let payload_len = total_len
+        .saturating_sub(ip_header_len)
+        .saturating_sub(tcp_header_len)
+        .min(tcp.len().saturating_sub(tcp_header_len));
+    Some(PacketInfo {
+        timestamp,
+        frame_index,
+        embedded: true,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        protocol: 6,
+        payload_len,
+        tcp_seq: (tcp.len() >= 8).then(|| u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]])),
+        tcp_ack: (tcp.len() >= 12).then(|| u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]])),
+        tcp_flags: (tcp.len() >= 14).then(|| tcp[13]),
+        tcp_window: (tcp.len() >= 16).then(|| u16::from_be_bytes([tcp[14], tcp[15]])),
+        ip_ttl: ttl,
+        ip_id,
+        fragment: FragmentInfo::default(),
+    })
 }
 
 /// 跑扫描检测 + 会话构建
@@ -1011,7 +1167,15 @@ pub fn export_not_blocked_pcap(
             crate::session::BLOCK_STATUS_NOT_BLOCKED => {
                 not_blocked += 1;
                 if let Some(indices) = &session.packet_indices {
-                    export_indices.extend(indices.iter().map(|&index| index as usize));
+                    export_indices.extend(indices.iter().map(|&index| index as usize).filter(
+                        |&index| {
+                            !parsed
+                                .infos
+                                .get(index)
+                                .map(|info| info.embedded)
+                                .unwrap_or(false)
+                        },
+                    ));
                 }
             }
             crate::session::BLOCK_STATUS_UNKNOWN => unknown += 1,
@@ -1335,6 +1499,50 @@ mod tests {
         let verification = report.verification.expect("应有验证报告");
         assert_eq!(verification.not_applicable, 1);
         assert!(verification.entries.is_empty());
+    }
+
+    #[test]
+    fn icmp_error_embedded_tcp_is_counted_as_tcp_stream() {
+        // 外层 ICMP 目的不可达，内嵌原始 IPv4/TCP SYN；Wireshark 会把内嵌 TCP
+        // 归入 tcp.stream，这里必须同样计入 TCP 会话编号。
+        let inner_src = [10, 0, 0, 1];
+        let inner_dst = [10, 0, 0, 2];
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&[0x45, 0x00]);
+        inner.extend_from_slice(&40u16.to_be_bytes());
+        inner.extend_from_slice(&[0, 1, 0x40, 0x00, 64, 6, 0, 0]);
+        inner.extend_from_slice(&inner_src);
+        inner.extend_from_slice(&inner_dst);
+        inner.extend_from_slice(&12345u16.to_be_bytes());
+        inner.extend_from_slice(&80u16.to_be_bytes());
+        inner.extend_from_slice(&100u32.to_be_bytes());
+        inner.extend_from_slice(&0u32.to_be_bytes());
+        inner.extend_from_slice(&[0x50, SYN, 0xfa, 0xf0, 0, 0, 0, 0]);
+
+        let mut outer = Vec::new();
+        outer.extend_from_slice(&[0x45, 0x00]);
+        outer.extend_from_slice(&(20u16 + 8 + inner.len() as u16).to_be_bytes());
+        outer.extend_from_slice(&[0, 2, 0x40, 0x00, 64, 1, 0, 0]);
+        outer.extend_from_slice(&inner_dst);
+        outer.extend_from_slice(&inner_src);
+        outer.extend_from_slice(&[3, 3, 0, 0, 0, 0, 0, 0]);
+        outer.extend_from_slice(&inner);
+
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&outer);
+        let bytes = build_pcap(&[(1_000_000, frame)]);
+        let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
+        assert_eq!(report.summary.tcp_sessions, 1);
+        let tcp = report
+            .sessions
+            .iter()
+            .find(|session| session.legacy.five_tuple.protocol_number == 6)
+            .expect("应识别出 ICMP 内嵌 TCP 会话");
+        assert_eq!(tcp.legacy.five_tuple.client_port, 12345);
+        assert_eq!(tcp.legacy.five_tuple.server_port, 80);
+        assert!(tcp.capture.syn_seen);
+        assert!(!report.scan.detected, "ICMP 内嵌报文不应参与扫描检测");
     }
 
     #[test]

@@ -399,7 +399,7 @@ impl ScanAnalyzer {
 
     /// 处理一个报文（只关心 TCP SYN / SYN-ACK）
     pub fn process(&mut self, packet: &PacketInfo) {
-        if packet.protocol != 6 {
+        if packet.protocol != 6 || packet.embedded {
             return;
         }
         let Some(flags) = packet.tcp_flags else {

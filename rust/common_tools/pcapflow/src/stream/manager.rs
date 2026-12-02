@@ -420,6 +420,7 @@ mod tests {
         PacketInfo {
             timestamp: 123456789,
             frame_index: 0,
+            embedded: false,
             src_ip,
             dst_ip,
             src_port,
@@ -519,6 +520,7 @@ mod tests {
         PacketInfo {
             timestamp: ts,
             frame_index: 0,
+            embedded: false,
             src_ip,
             dst_ip,
             src_port,
@@ -582,6 +584,7 @@ mod tests {
         PacketInfo {
             timestamp: ts,
             frame_index: 0,
+            embedded: false,
             src_ip: SERVER,
             dst_ip: CLIENT,
             src_port: 80,

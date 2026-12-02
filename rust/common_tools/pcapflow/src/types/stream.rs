@@ -1181,6 +1181,7 @@ mod tests {
         let rst = PacketInfo {
             timestamp: 5000,
             frame_index: 0,
+            embedded: false,
             src_ip: ip(10, 0, 0, 2),
             dst_ip: ip(10, 0, 0, 1),
             src_port: 80,
@@ -1252,6 +1253,7 @@ mod tests {
         PacketInfo {
             timestamp: ts,
             frame_index: 0,
+            embedded: false,
             src_ip,
             dst_ip,
             src_port,

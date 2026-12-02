@@ -35,6 +35,9 @@ pub struct PacketInfo {
     /// 原始 PCAP 帧序号（0 起）；用于按 Wireshark 的帧顺序分配 tcp.stream，
     /// 不受时间戳乱序影响。
     pub frame_index: u64,
+    /// 是否来自 ICMP/ICMPv6 错误报文中内嵌的原始 IP/TCP 头（Wireshark 也会把它
+    /// 归入对应的 tcp.stream；本字段用于扫描检测等场景排除这类伪 TCP 报文）。
+    pub embedded: bool,
     /// 源IP地址
     pub src_ip: IpAddr,
     /// 目的IP地址
@@ -68,6 +71,7 @@ impl Default for PacketInfo {
         Self {
             timestamp: 0,
             frame_index: 0,
+            embedded: false,
             src_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             dst_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             src_port: 0,
@@ -90,6 +94,7 @@ impl From<crate::types::packet::Packet> for PacketInfo {
         Self {
             timestamp: packet.timestamp().as_micros() as u64,
             frame_index: 0,
+            embedded: false,
             src_ip: packet.src_ip.unwrap_or_else(|| IpAddr::V4(0.into())),
             dst_ip: packet.dst_ip.unwrap_or_else(|| IpAddr::V4(0.into())),
             src_port: packet.src_port.unwrap_or(0),
