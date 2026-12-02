@@ -437,6 +437,7 @@
                                     <li>支持 Ethernet（含 VLAN）/ Linux cooked v1/v2 / Raw IP（含 Raw IPv4/IPv6）链路层，IPv4 / IPv6，TCP / UDP / ICMP；Token Ring / FDDI 暂不解析。</li>
                                     <li>扫描阈值默认取自现网 <code>scanner_v1</code> 配置（窗口 2s、端口阈值 10、SYN 阈值 10、差值 8、重传 15、连接 5、成功 3）。</li>
                                     <li>「未阻断 PCAP」会保存到服务端目录（默认用户下载目录/common_tools），便于用 Wireshark 复查。</li>
+                                    <li><b>验证范围</b>：扫描检测命中时，阻断验证只统计扫描源 IP 的会话；其他客户端不进入未阻断/已阻断列表。显式关闭扫描检测（scan=0）时按全部会话验证。</li>
                                     <li>会话列表、抓包完整性与阻断验证条目<b>各自独立分页</b>（页面每页请求 500 条，接口默认 200 条、上限 5000），翻动某一页不会影响其他页；百万级流可用过滤条件缩小范围。</li>
                                 </ul>
                                 <div class="pf-row" style="margin-top: 10px;">
@@ -561,6 +562,7 @@
             total: Number(report.total) || 0,
             reportText: report.report_text || '',
             modeName: report.mode_name || '',
+            scannerOnly: !!report.scanner_only,
             blocked: Number(report.blocked) || 0,
             notBlocked: Number(report.not_blocked) || 0,
             unknown: Number(report.unknown) || 0
@@ -583,7 +585,8 @@
         if (currentTab === 'capture') {
             detail = ' · 服务端镜像筛选命中 ' + view.total + ' 条';
         } else if (currentTab === 'verify') {
-            detail = ' · 进入验证范围 ' + view.total + ' 条' + (view.modeName ? '（' + view.modeName + '）' : '');
+            detail = ' · 进入验证范围 ' + view.total + ' 条' + (view.modeName ? '（' + view.modeName + '）' : '') +
+                (view.scannerOnly ? ' · 仅扫描源 IP' : '');
         } else {
             detail = ' · 命中 ' + view.total + ' 条';
         }

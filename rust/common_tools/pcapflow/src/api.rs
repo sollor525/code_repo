@@ -189,6 +189,8 @@ pub struct VerificationReport {
     pub mode: String,
     pub mode_name: String,
     pub description: String,
+    /// 是否只验证扫描检测命中的源 IP 会话
+    pub scanner_only: bool,
     /// 进入验证范围的会话数（blocked + not_blocked + unknown）
     pub total: usize,
     /// 满足模式触发条件、可给出明确 blocked / not_blocked 的会话数
@@ -246,6 +248,8 @@ pub struct AnalysisReport {
 pub struct ExportData {
     /// 重新打包的 PCAP 字节
     pub pcap: Vec<u8>,
+    /// 是否只导出扫描检测命中的源 IP 会话
+    pub scanner_only: bool,
     /// 进入验证范围的会话数
     pub total: usize,
     pub blocked: usize,
@@ -584,6 +588,13 @@ fn render_analysis(
     let json_text = json_text_sessions(&page_views, true);
     let csv_text = csv_sessions(&page_views, options.verbose);
 
+    let scanner_only = options.scan_enabled && !scan_report.findings.is_empty();
+    if scanner_only && options.verify_mode.is_some() {
+        warnings.push(
+            "阻断验证范围已按 NPatch V1 扫描检测结果收窄到扫描源 IP 的会话；非扫描客户端不参与验证。"
+                .to_string(),
+        );
+    }
     let verification = options.verify_mode.map(|mode| {
         build_verification(
             sessions,
@@ -591,6 +602,7 @@ fn render_analysis(
             mode,
             options.offset,
             limit,
+            scanner_only,
             &mut warnings,
         )
     });
@@ -653,6 +665,7 @@ fn build_verification(
     mode: BlockingMode,
     offset: usize,
     limit: usize,
+    scanner_only: bool,
     warnings: &mut Vec<String>,
 ) -> VerificationReport {
     let mode_code = match mode {
@@ -665,6 +678,7 @@ fn build_verification(
     let candidates: Vec<&SessionRecord> = sessions
         .iter()
         .filter(|session| filter.matches_record(session))
+        .filter(|session| !scanner_only || session.scan_rules != 0)
         .filter(|session| {
             session
                 .blocking
@@ -739,10 +753,17 @@ fn build_verification(
     let applicable = blocked + not_blocked;
 
     if total == 0 {
-        warnings.push(format!(
-            "没有属于「{}」验证范围、且符合过滤条件的会话；请确认抓包位置或过滤条件。",
-            mode.name_cn()
-        ));
+        if scanner_only {
+            warnings.push(
+                "扫描检测命中的源 IP 没有符合当前过滤条件、可参与该模式验证的 TCP 会话。"
+                    .to_string(),
+            );
+        } else {
+            warnings.push(format!(
+                "没有属于「{}」验证范围、且符合过滤条件的会话；请确认抓包位置或过滤条件。",
+                mode.name_cn()
+            ));
+        }
     } else if unknown > 0 {
         warnings.push(format!(
             "有 {} 个会话因抓包不完整（单向/缺少握手）无法判断「{}」是否生效，已标记为无法判定。",
@@ -770,11 +791,17 @@ fn build_verification(
         unknown,
         not_applicable,
     );
+    let report_text = if scanner_only {
+        format!("# 验证范围: 仅 NPatch V1 扫描检测命中的源 IP 会话\n\n{report_text}")
+    } else {
+        report_text
+    };
 
     VerificationReport {
         mode: mode.slug().to_string(),
         mode_name: mode.name_cn().to_string(),
         description: mode.description().to_string(),
+        scanner_only,
         total,
         applicable,
         blocked,
@@ -949,7 +976,8 @@ pub fn export_not_blocked_pcap(
 ) -> Result<ExportData, AnalyzeError> {
     let mode = options.verify_mode.ok_or(AnalyzeError::MissingVerifyMode)?;
     let parsed = parse_file(bytes, true)?;
-    let (sessions, _, _) = run_sessions(&parsed, options, true);
+    let (sessions, _, scan_report) = run_sessions(&parsed, options, true);
+    let scanner_only = options.scan_enabled && !scan_report.findings.is_empty();
 
     let mode_code = match mode {
         BlockingMode::OneWay => crate::session::BLOCKING_MODE_ONE_WAY,
@@ -965,6 +993,9 @@ pub fn export_not_blocked_pcap(
     let mut export_indices: Vec<usize> = Vec::new();
     for session in &sessions {
         if !options.filter.matches_record(session) {
+            continue;
+        }
+        if scanner_only && session.scan_rules == 0 {
             continue;
         }
         let Some(blocking) = &session.blocking else {
@@ -1002,6 +1033,7 @@ pub fn export_not_blocked_pcap(
 
     Ok(ExportData {
         pcap,
+        scanner_only,
         total,
         blocked,
         not_blocked,
@@ -1141,6 +1173,45 @@ mod tests {
             (1_000_100, server(500, 101, SYN | ACK, &[])),
             (1_000_200, client(101, 501, ACK, &[])),
         ]
+    }
+
+    #[test]
+    fn verification_only_covers_scanner_source_ips_when_scan_detected() {
+        let scanner = [10, 0, 0, 9];
+        let mut packets = Vec::new();
+        for index in 0..10u16 {
+            packets.push((
+                1_000_000 + index as u64 * 1000,
+                build_frame(
+                    scanner,
+                    SERVER,
+                    50000 + index,
+                    1000 + index,
+                    100,
+                    0,
+                    SYN,
+                    64240,
+                    64,
+                    0,
+                    &[],
+                ),
+            ));
+        }
+        // 同一抓包里还有一条普通客户端握手，扫描命中后不应进入验证列表。
+        packets.extend(handshake_packets());
+        let bytes = build_pcap(&packets);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::Ack);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        assert!(report.scan.detected);
+        assert_eq!(report.scan.scanner_ip_count, 1);
+        let verification = report.verification.expect("应有验证报告");
+        assert!(verification.scanner_only);
+        assert_eq!(verification.total, 10, "只应验证扫描源 IP 的会话");
+        assert!(verification
+            .entries
+            .iter()
+            .all(|entry| entry.flow_id.starts_with("10.0.0.9:")));
     }
 
     #[test]

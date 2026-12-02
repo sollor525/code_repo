@@ -56,9 +56,10 @@
   `cache_id` 并留空请求体，服务端复用已解析结果（≤16 MiB 文件才会返回 id）。
 - 分析：`scan=0` 关闭扫描；`scan_window_ms`、`scan_*_threshold` 覆盖 NPatch V1 阈值；
   `idle_timeout_ms` 启用空闲切分；`verbose=1` 输出完整 JSON/CSV
-- 阻断验证：`verify_mode=one_way|ack|syn|hijack|web_scan`；结果
-  `blocked/not_blocked/unknown/not_applicable`，抓包不完整时 `unknown`，不会伪装成
-  `not_blocked`。
+- 阻断验证：`verify_mode=one_way|ack|syn|hijack|web_scan`；扫描检测命中时只验证
+  扫描源 IP 的会话（响应 `verification.scanner_only=true`），非扫描客户端不进入验证列表；
+  显式 `scan=0` 关闭扫描时按全部会话验证；结果 `blocked/not_blocked/unknown/not_applicable`，
+  抓包不完整时 `unknown`，不会伪装成 `not_blocked`。
 
 响应包含 `file`、`summary`、`sessions`（当前页）、`scan`、可选 `verification`、
 `matched_sessions`、`returned_sessions`、`page/page_count/page_size`、`json_text`、

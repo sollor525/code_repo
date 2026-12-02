@@ -40,7 +40,8 @@
   ACKed-unseen 和不完整 IP 分片，SYN-only（主机不存在）/ SYN+RST（端口关闭）/ 缺握手
   不判为丢包；有镜像丢包证据时阻断状态一律优先标为 `unknown`；
   按 SYN / ACK / Hijack / WebScan / 单向五种模式判定阻断，状态区分
-  `blocked / not_blocked / unknown / not_applicable`（抓包不完整时不会误报未阻断）。
+  `blocked / not_blocked / unknown / not_applicable`（抓包不完整时不会误报未阻断）；
+  扫描检测命中源 IP 时，验证和未阻断导出只针对扫描源 IP 的会话，普通客户端不进入验证失败列表。
 - 新增 `scan.rs`：NPatch V1 扫描器识别（仅 IPv4 TCP SYN / SYN-ACK，按 (sip,dip) 固定窗口），
   判定规则与 `scanner_detect.c` 的 V1 实现一致；窗口在超时/分析结束时判定，避免窗口中途
   「先发 SYN、后收 SYN-ACK」被误报；扫描状态集合有上限并定期清扫过期窗口；默认阈值取自现网
@@ -89,7 +90,7 @@
 ## 测试
 
 ```bash
-cargo test        # 98 个单元测试 + 26 个移植的端到端集成测试
+cargo test        # 99 个单元测试 + 26 个移植的端到端集成测试
 ```
 
 `tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的五种阻断模式、大小端 PCAP 与真实
