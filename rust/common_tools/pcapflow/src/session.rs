@@ -2434,12 +2434,37 @@ pub fn build_sessions(
             }
         });
     }
-    built.sort_by_key(|(first_index, _)| *first_index);
+    // Wireshark 按原始帧顺序分配 tcp.stream；时间戳乱序时不能按排序后的数组位置
+    // 编号。frame_index 在解析阶段随报文保留，这里用它作为首选排序键。
+    built.sort_by_key(|(first_index, _)| {
+        (
+            packets
+                .get(*first_index)
+                .map(|packet| packet.frame_index)
+                .unwrap_or(0),
+            *first_index,
+        )
+    });
 
+    // Wireshark 的 tcp.stream 只统计 TCP 会话；UDP/ICMP 不占 TCP stream 编号。
+    // 因此先按首包顺序给 TCP 分配 0..tcp_count-1，再把非 TCP 会话排在 TCP 编号之后，
+    // 保证混合协议抓包中 TCP 的 session_id 仍与 Wireshark tcp.stream 对齐。
+    let tcp_count = built
+        .iter()
+        .filter(|(_, record)| record.protocol == 6)
+        .count() as u32;
+    let mut tcp_id = 0u32;
+    let mut other_id = tcp_count;
     let mut records: Vec<SessionRecord> = Vec::with_capacity(built.len());
     let mut stats = SessionStats::default();
-    for (session_id, (_, mut record)) in built.into_iter().enumerate() {
-        record.session_id = session_id as u32;
+    for (_, mut record) in built {
+        if record.protocol == 6 {
+            record.session_id = tcp_id;
+            tcp_id = tcp_id.saturating_add(1);
+        } else {
+            record.session_id = other_id;
+            other_id = other_id.saturating_add(1);
+        }
         stats.add_record(&record);
         records.push(record);
     }
@@ -2730,6 +2755,75 @@ mod tests {
         assert!(sessions[0].tcp_quality.sequence_tracking_truncated);
         assert_eq!(sessions[0].tcp_quality.sequence_gaps, 0);
         assert!(!sessions[0].capture.mirror_incomplete);
+    }
+
+    #[test]
+    fn non_tcp_sessions_do_not_shift_tcp_stream_ids() {
+        // TCP A @t1, UDP @t2, TCP B @t3。Wireshark tcp.stream 是 A=0,B=1；
+        // UDP 不能占掉 TCP 的编号。非 TCP 编号排在全部 TCP 之后。
+        let mut udp = packet(2_000, [10, 0, 0, 3], [10, 0, 0, 4], 5353, 53, 0, 0, 0, 0, 0);
+        udp.protocol = 17;
+        udp.tcp_seq = None;
+        udp.tcp_ack = None;
+        udp.tcp_flags = None;
+        udp.tcp_window = None;
+        let packets = vec![
+            packet(1_000, CLIENT, SERVER, 40000, 80, 100, 0, SYNF, 0, 64240),
+            udp,
+            packet(
+                3_000,
+                [10, 0, 0, 5],
+                SERVER,
+                40001,
+                80,
+                700,
+                0,
+                SYNF,
+                0,
+                64240,
+            ),
+        ];
+        let (records, _) = build_sessions(&packets, &options(), &ScannerIndex::default());
+        let sessions = views(records);
+        let tcp_ids: Vec<u32> = sessions
+            .iter()
+            .filter(|session| session.legacy.five_tuple.protocol_number == 6)
+            .map(|session| session.session_id)
+            .collect();
+        assert_eq!(tcp_ids, vec![0, 1]);
+        let udp_id = sessions
+            .iter()
+            .find(|session| session.legacy.five_tuple.protocol_number == 17)
+            .map(|session| session.session_id)
+            .expect("应有 UDP 会话");
+        assert_eq!(udp_id, 2, "非 TCP 编号应排在 TCP 之后");
+    }
+
+    #[test]
+    fn tcp_stream_ids_follow_original_frame_order_not_timestamp_order() {
+        let mut late_frame = packet(1_000, CLIENT, SERVER, 40000, 80, 100, 0, SYNF, 0, 64240);
+        late_frame.frame_index = 5;
+        let mut early_frame = packet(
+            2_000,
+            [10, 0, 0, 3],
+            SERVER,
+            40001,
+            80,
+            700,
+            0,
+            SYNF,
+            0,
+            64240,
+        );
+        early_frame.frame_index = 1;
+        let packets = vec![late_frame, early_frame];
+        let (records, _) = build_sessions(&packets, &options(), &ScannerIndex::default());
+        let sessions = views(records);
+        // 按 Wireshark 帧顺序，frame_index=1 的会话应是 stream 0。
+        assert_eq!(sessions[0].session_id, 0);
+        assert_eq!(sessions[0].legacy.five_tuple.client_port, 40001);
+        assert_eq!(sessions[1].session_id, 1);
+        assert_eq!(sessions[1].legacy.five_tuple.client_port, 40000);
     }
 
     #[test]

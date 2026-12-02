@@ -313,6 +313,7 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
                     &parser,
                     &mut parsed,
                     raw.timestamp,
+                    raw_packet_count.saturating_sub(1),
                     &raw.ip,
                     raw.fragment,
                     None,
@@ -325,6 +326,7 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
             &parser,
             &mut parsed,
             timestamp,
+            raw_packet_count.saturating_sub(1),
             ip,
             FragmentInfo::default(),
             (linktype == 1).then_some(frame),
@@ -339,6 +341,7 @@ pub(crate) fn parse_file(bytes: &[u8], store_frames: bool) -> Result<ParsedFile,
             &parser,
             &mut parsed,
             raw.timestamp,
+            raw_packet_count.saturating_sub(1),
             &raw.ip,
             raw.fragment,
             None,
@@ -381,14 +384,16 @@ fn push_parsed_ip(
     parser: &PacketParser,
     parsed: &mut Vec<(PacketInfo, Option<Packet>)>,
     timestamp: u64,
+    frame_index: u64,
     ip: &[u8],
     fragment: FragmentInfo,
     original_frame: Option<&[u8]>,
     store_frames: bool,
 ) -> bool {
-    let Ok(info) = parser.parse_info(timestamp, ip, fragment) else {
+    let Ok(mut info) = parser.parse_info(timestamp, ip, fragment) else {
         return false;
     };
+    info.frame_index = frame_index;
     let packet = if store_frames {
         let frame = match original_frame {
             // Ethernet 输入保留原始 L2 帧（MAC/VLAN/padding）。

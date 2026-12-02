@@ -360,7 +360,7 @@
                             <div class="pf-table-wrap">
                                 <table class="seq-table" id="flowTable">
                                     <thead><tr>
-                                        <th title="会话 ID 均从 0 开始；仅当整份抓包全部为 TCP 时与 Wireshark 的 tcp.stream 一致，混合协议（UDP/ICMP）时编号可能整体偏移">会话 ID（0 起；纯 TCP 抓包等同 tcp.stream）· 状态</th><th>包 · 字节</th><th>抓包 · 握手</th><th>乱序 · 重传</th><th>扫描</th><th>阻断</th>
+                                        <th title="会话 ID 从 0 开始；TCP 会话按原始帧顺序编号，与 Wireshark 的 tcp.stream 一致；UDP/ICMP 会话编号排在全部 TCP 之后">会话 ID（0 起；TCP 等同 tcp.stream）· 状态</th><th>包 · 字节</th><th>抓包 · 握手</th><th>乱序 · 重传</th><th>扫描</th><th>阻断</th>
                                     </tr></thead>
                                     <tbody><tr><td colspan="6" class="pf-hint">尚未分析。选择 / 拖入 PCAP 后点击「开始分析」。</td></tr></tbody>
                                 </table>

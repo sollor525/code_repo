@@ -96,7 +96,7 @@ Host，并确保代理传递正确的 `Host`/`Origin`。
 ```bash
 cd src-tauri && cargo test --no-default-features   # 应用逻辑（155 个）
 cd ../genpcap && cargo test                        # 29 个
-cd ../pcapflow && cargo test                       # 96 单测 + 26 集成
+cd ../pcapflow && cargo test                       # 98 单测 + 26 集成
 ```
 
 ## API

@@ -32,6 +32,9 @@ pub struct FragmentInfo {
 pub struct PacketInfo {
     /// 时间戳（微秒）
     pub timestamp: u64,
+    /// 原始 PCAP 帧序号（0 起）；用于按 Wireshark 的帧顺序分配 tcp.stream，
+    /// 不受时间戳乱序影响。
+    pub frame_index: u64,
     /// 源IP地址
     pub src_ip: IpAddr,
     /// 目的IP地址
@@ -64,6 +67,7 @@ impl Default for PacketInfo {
     fn default() -> Self {
         Self {
             timestamp: 0,
+            frame_index: 0,
             src_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             dst_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             src_port: 0,
@@ -85,6 +89,7 @@ impl From<crate::types::packet::Packet> for PacketInfo {
     fn from(packet: crate::types::packet::Packet) -> Self {
         Self {
             timestamp: packet.timestamp().as_micros() as u64,
+            frame_index: 0,
             src_ip: packet.src_ip.unwrap_or_else(|| IpAddr::V4(0.into())),
             dst_ip: packet.dst_ip.unwrap_or_else(|| IpAddr::V4(0.into())),
             src_port: packet.src_port.unwrap_or(0),

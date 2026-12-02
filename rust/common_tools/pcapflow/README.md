@@ -30,9 +30,9 @@
   计入不完整统计。Token Ring / FDDI 明确报错而不冒充解析。
 - 新增 `session.rs`：按五元组 + SYN base_seq + FIN/RST 切分会话（对齐 Wireshark TCP stream
   行为，端口复用不会被合并；空闲切分默认关闭，可用 `idle_timeout_ms` 显式开启）；
-  `session_id` 从 0 开始，先按每个会话首包在**时间戳排序后的报文序列**中的位置全局排序再编号，
-  因此不会把同一五元组的后续 split 排到其他五元组前面；仅当整份抓包全部为 TCP 且帧时间戳
-  有序时，与 Wireshark `tcp.stream` 一致，混合 UDP/ICMP 时会整体偏移；
+  `session_id` 从 0 开始，TCP 会话按**原始帧序号**（frame_index）排序编号，因此即使时间戳
+  乱序、或抓包中混有 UDP/ICMP，TCP 会话编号仍与 Wireshark `tcp.stream` 一致；非 TCP 会话
+  编号排在全部 TCP 之后（本机 `cs.pcap` 实测 21,801 个 TCP 会话与 tshark 全部一致）；
   自动纠正抓包起点（SYN / SYN-ACK / midstream）下的客户端/服务器方向；抓包中途且端口启发式
   无法判定方向时标记 `capture.orientation_known=false`，阻断验证返回 `unknown`，不猜测；
   统计方向完整性、最终序列缺口、乱序/重传/去重负载、分片情况；序列缺口以 SYN/SYN-ACK
@@ -89,7 +89,7 @@
 ## 测试
 
 ```bash
-cargo test        # 96 个单元测试 + 26 个移植的端到端集成测试
+cargo test        # 98 个单元测试 + 26 个移植的端到端集成测试
 ```
 
 `tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的五种阻断模式、大小端 PCAP 与真实
