@@ -505,7 +505,7 @@ fn test_verify_syn_blocked() {
         (20_000_200, s2c(500, 101, SYN | ACK, &[])),
         (20_000_300, npatch_pkt(501, 101, RST | ACK, &[])), // NPatch 注入 RST
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Syn);
+    let streams = analyze_verify(&packets, BlockingMode::ClientSyn);
     let s = &streams[0];
     assert!(s.verification.blocked, "SYN 阻断应判定为已阻断");
     assert!(s.verification.reason.contains("SYN 阻断"));
@@ -526,7 +526,7 @@ fn test_verify_syn_not_blocked() {
         (21_000_350, c2s(101, 501, ACK, &[])),
         (21_000_500, c2s(101, 501, PSH | ACK, b"hello")),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Syn);
+    let streams = analyze_verify(&packets, BlockingMode::ClientSyn);
     let s = &streams[0];
     assert!(
         !s.verification.blocked,
@@ -543,7 +543,7 @@ fn test_verify_ack_blocked() {
         (22_000_350, c2s(101, 501, ACK, &[])),
         (22_000_500, npatch_pkt(501, 101, RST, &[])), // NPatch 注入 RST
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Ack);
+    let streams = analyze_verify(&packets, BlockingMode::ClientAck);
     let s = &streams[0];
     assert!(s.verification.blocked, "ACK 阻断应判定为已阻断");
     assert!(s.verification.reason.contains("ACK 阻断"));
@@ -566,7 +566,7 @@ fn test_verify_ack_not_blocked() {
         ),
         (23_000_700, s2c(501, 119, PSH | ACK, b"HTTP/1.1 200 OK")),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Ack);
+    let streams = analyze_verify(&packets, BlockingMode::ClientAck);
     let s = &streams[0];
     assert!(
         !s.verification.blocked,
@@ -591,7 +591,7 @@ fn test_verify_hijack_blocked() {
             npatch_pkt(501, 119, PSH | ACK, b"HTTP/1.1 404 Not Found\r\n\r\n"),
         ),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Hijack);
+    let streams = analyze_verify(&packets, BlockingMode::ClientHijack);
     let s = &streams[0];
     assert!(s.verification.blocked, "Hijack 应判定为已阻断");
     assert!(s.verification.reason.contains("Hijack"));
@@ -620,7 +620,7 @@ fn test_verify_hijack_not_blocked() {
             s2c(501, 119, PSH | ACK, b"HTTP/1.1 200 OK\r\n\r\nreal"),
         ),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::Hijack);
+    let streams = analyze_verify(&packets, BlockingMode::ClientHijack);
     let s = &streams[0];
     assert!(!s.verification.blocked, "真实服务器响应不应判为 Hijack");
 }
@@ -639,10 +639,10 @@ fn test_verify_webscan_blocked_rst() {
         ),
         (26_000_700, npatch_pkt(501, 124, RST, &[])),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::WebScan);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectAck);
     let s = &streams[0];
     assert!(s.verification.blocked, "Web 扫描防护应判定为已阻断");
-    assert!(s.verification.reason.contains("Web 扫描防护"));
+    assert!(s.verification.reason.contains("ACK 阻断"));
     assert!(s.verification.reason.contains("RST"));
 }
 
@@ -662,7 +662,7 @@ fn test_verify_webscan_blocked_hijack() {
             npatch_pkt(501, 123, PSH | ACK, b"HTTP/1.1 403 Forbidden\r\n\r\n"),
         ),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::WebScan);
+    let streams = analyze_verify(&packets, BlockingMode::ClientHijack);
     let s = &streams[0];
     assert!(s.verification.blocked, "Web 扫描防护(hijack)应判定为已阻断");
     assert!(s.verification.reason.contains("PSH/ACK"));
@@ -681,7 +681,7 @@ fn test_verify_webscan_not_blocked() {
         ),
         (28_000_700, s2c(501, 119, PSH | ACK, b"HTTP/1.1 200 OK")),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::WebScan);
+    let streams = analyze_verify(&packets, BlockingMode::ClientHijack);
     let s = &streams[0];
     assert!(!s.verification.blocked, "正常响应的 web 流不应判为已阻断");
 }
@@ -694,7 +694,7 @@ fn test_real_sample_ack_block() {
     let linktype = reader.global_header().linktype;
     let parser = PacketParser::new(false, false, linktype);
     let config = StreamManagerConfig {
-        verify_blocking: Some(BlockingMode::Ack),
+        verify_blocking: Some(BlockingMode::ClientAck),
         ..test_config()
     };
     let mut manager = StreamManager::new(config);
@@ -735,10 +735,11 @@ fn test_verify_oneway_blocked_rst() {
         ),
         (30_000_700, npatch_pkt(501, 119, RST, &[])),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::OneWay);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectAck);
     let s = &streams[0];
     assert!(s.verification.blocked, "单向阻断(RST)应判定为已阻断");
-    assert!(s.verification.reason.contains("单向阻断成功"));
+    assert!(s.verification.reason.contains("ACK 阻断"));
+    assert!(s.verification.reason.contains("RST"));
 }
 
 /// 单向阻断成功（hijack 方式）：服务器返回有效数据前收到 NPatch 伪造响应。
@@ -757,10 +758,10 @@ fn test_verify_oneway_blocked_hijack() {
             npatch_pkt(501, 119, PSH | ACK, b"HTTP/1.1 404 Not Found\r\n\r\n"),
         ),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::OneWay);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectHijack);
     let s = &streams[0];
     assert!(s.verification.blocked, "单向阻断(hijack)应判定为已阻断");
-    assert!(s.verification.reason.contains("hijack"));
+    assert!(s.verification.reason.contains("PSH/ACK"));
 }
 
 /// 单向阻断成功（握手阶段）：三次握手完成前即收到 NPatch RST。
@@ -770,7 +771,7 @@ fn test_verify_oneway_blocked_at_syn() {
         (32_000_000, c2s(100, 0, SYN, &[])),
         (32_000_200, npatch_pkt(0, 101, RST | ACK, &[])),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::OneWay);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectSyn);
     let s = &streams[0];
     assert!(s.verification.blocked, "握手阶段被 RST 也属于单向阻断成功");
 }
@@ -797,7 +798,7 @@ fn test_verify_oneway_not_blocked_server_replied_first() {
         // NPatch 的 RST 来得太晚
         (33_000_900, npatch_pkt(520, 119, RST, &[])),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::OneWay);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectSyn);
     let s = &streams[0];
     assert!(
         !s.verification.blocked,
@@ -815,7 +816,7 @@ fn test_verify_oneway_not_blocked_normal() {
         (34_000_500, c2s(101, 501, PSH | ACK, b"hello")),
         (34_000_700, s2c(501, 106, PSH | ACK, b"hi there")),
     ];
-    let streams = analyze_verify(&packets, BlockingMode::OneWay);
+    let streams = analyze_verify(&packets, BlockingMode::ReflectSyn);
     let s = &streams[0];
     assert!(!s.verification.blocked, "正常连接不应判为单向阻断");
 }

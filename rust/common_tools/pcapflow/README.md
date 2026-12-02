@@ -39,8 +39,10 @@
   的 ISN+1 为基准，因此握手后的前段数据缺失也能识别；镜像不完整只依据序列缺口、
   ACKed-unseen 和不完整 IP 分片，SYN-only（主机不存在）/ SYN+RST（端口关闭）/ 缺握手
   不判为丢包；有镜像丢包证据时阻断状态一律优先标为 `unknown`；
-  按 SYN / ACK / Hijack / WebScan / 单向五种模式判定阻断，状态区分
+  按 NPatch「阻断方向 + 阶段」组合判定：单向 client / 单向 server / 双向 / 反弹 ×
+  SYN / ACK / Hijack（默认反弹 + SYN），状态区分
   `blocked / not_blocked / unknown / not_applicable`（抓包不完整时不会误报未阻断）；
+  另有 `leak` 信息泄露检测：客户端收到 RST(窗口888) 后服务器是否仍发送响应数据；
   扫描检测命中源 IP 时，验证和未阻断导出只针对扫描源 IP 的会话，普通客户端不进入验证失败列表。
 - 新增 `scan.rs`：NPatch V1 扫描器识别（仅 IPv4 TCP SYN / SYN-ACK，按 (sip,dip) 固定窗口），
   判定规则与 `scanner_detect.c` 的 V1 实现一致；窗口在超时/分析结束时判定，避免窗口中途
@@ -64,7 +66,7 @@
   （对齐 Wireshark `tcp.acked_unseen` 的意图）。
 - 双向五元组归并、三次握手 / 四次挥手 / RST 状态机、流统计（原 `StreamManager` 仍保留，
   供旧集成测试与底层复用；新的会话视图在 `session.rs` 中独立实现）。
-- NPatch 5 种阻断验证模式与未阻断会话导出。
+- NPatch 方向+阶段阻断验证（12 种组合）、信息泄露检测与未阻断会话导出。
 
 ## 与 Wireshark 的已知边界
 
@@ -90,10 +92,10 @@
 ## 测试
 
 ```bash
-cargo test        # 99 个单元测试 + 26 个移植的端到端集成测试
+cargo test        # 102 个单元测试 + 26 个移植的端到端集成测试
 ```
 
-`tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的五种阻断模式、大小端 PCAP 与真实
+`tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的阻断模式、大小端 PCAP 与真实
 NPatch 样本 `tests/fixtures/ack_rest.pcap`；新增的分片/会话/扫描逻辑由各模块内联测试覆盖。
 
 ## 来源与许可

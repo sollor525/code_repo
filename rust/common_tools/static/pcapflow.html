@@ -160,7 +160,7 @@
             <header class="tool-head">
                 <span class="eyebrow">TCP · PCAP FLOW ANALYZER — npatch verify</span>
                 <h1>PCAP 流分析</h1>
-                <p>读取经典 PCAP 抓包，按五元组重建 TCP 流并跟踪握手 / 挥手 / RST 状态；支持 5 种 NPatch 阻断验证模式（单向、ACK、SYN、Hijack、Web 扫描），可把未阻断的会话导出为 PCAP 复查。所有分析均在本机完成。</p>
+                <p>读取经典 PCAP 抓包，按五元组重建 TCP 流并跟踪握手 / 挥手 / RST 状态；阻断验证参考 NPatch 设计，按「单向 client / 单向 server / 双向 / 反弹」方向与「SYN / ACK / Hijack」阶段组合（默认反弹 + SYN），并提供信息泄露检测；可把未阻断的会话导出为 PCAP 复查。所有分析均在本机完成。</p>
             </header>
 
             <div class="workspace io">
@@ -186,14 +186,30 @@
                             </div>
 
                             <div class="form-group">
-                                <label class="form-label">验证模式</label>
+                                <label class="form-label">验证模式（阻断方向 + 阶段）</label>
                                 <select id="verifyMode" class="form-select">
                                     <option value="">关闭 — 常规分析（含扫描检测）</option>
-                                    <option value="one_way">单向阻断（通用）</option>
-                                    <option value="ack" selected>ACK 阻断</option>
-                                    <option value="syn">SYN 阻断</option>
-                                    <option value="hijack">Hijack 劫持</option>
-                                    <option value="web_scan">Web 扫描防护</option>
+                                    <optgroup label="SYN 阶段（握手完成前）">
+                                        <option value="reflect_syn" selected>反弹阻断 + SYN（默认）</option>
+                                        <option value="client_syn">单向 client 阻断 + SYN</option>
+                                        <option value="server_syn">单向 server 阻断 + SYN</option>
+                                        <option value="both_syn">双向阻断 + SYN</option>
+                                    </optgroup>
+                                    <optgroup label="ACK 阶段（握手后、服务器响应前）">
+                                        <option value="reflect_ack">反弹阻断 + ACK</option>
+                                        <option value="client_ack">单向 client 阻断 + ACK</option>
+                                        <option value="server_ack">单向 server 阻断 + ACK</option>
+                                        <option value="both_ack">双向阻断 + ACK</option>
+                                    </optgroup>
+                                    <optgroup label="Hijack 阶段（伪造 PSH/ACK 响应）">
+                                        <option value="reflect_hijack">反弹阻断 + Hijack</option>
+                                        <option value="client_hijack">单向 client 阻断 + Hijack</option>
+                                        <option value="server_hijack">单向 server 阻断 + Hijack</option>
+                                        <option value="both_hijack">双向阻断 + Hijack</option>
+                                    </optgroup>
+                                    <optgroup label="信息泄露检测">
+                                        <option value="leak">信息泄露检测（RST 后服务器是否仍响应）</option>
+                                    </optgroup>
                                 </select>
                             </div>
 
@@ -422,11 +438,11 @@
                             <div>
                                 <h3 style="color: var(--primary-color); margin-bottom: 0.6rem;">验证模式</h3>
                                 <ul style="line-height: 1.8; color: var(--text-secondary);">
-                                    <li><b>单向阻断</b>：服务器返回有效数据前，NPatch 已注入 RST 或伪造 PSH/ACK（窗口 888）。</li>
-                                    <li><b>ACK 阻断</b>：三次握手完成后、服务器返回有效数据前注入 RST（窗口 888）。</li>
-                                    <li><b>SYN 阻断</b>：三次握手完成前注入 RST（窗口 888）。</li>
-                                    <li><b>Hijack 劫持</b>：客户端发出请求后，注入带伪造负载的 PSH/ACK（窗口 888；TTL=60、IP-ID=0x8866 可作为高可信签名）。</li>
-                                    <li><b>Web 扫描防护</b>：web 端口流在请求后被注入 RST 或伪造 PSH/ACK。</li>
+                                    <li><b>方向 + 阶段</b>：参考 NPatch，按注入报文目的端分为「单向 client」「单向 server」「双向」「反弹」；按触发时机分为 SYN（握手前）、ACK（握手后/服务器响应前）、Hijack（伪造 PSH/ACK）。</li>
+                                    <li><b>反弹阻断 + SYN</b>：默认模式，任一方向在握手完成前出现 RST（窗口 888）即判定命中。</li>
+                                    <li><b>双向阻断</b>：客户端和服务器两个方向都必须出现注入报文，只命中一侧会明确说明。</li>
+                                    <li><b>Hijack 阶段</b>：客户端请求后注入带伪造负载的 PSH/ACK（窗口 888；TTL=60、IP-ID=0x8866 可作为高可信签名）。</li>
+                                    <li><b>信息泄露检测</b>：只检查客户端收到 NPatch RST（窗口 888）后，服务器是否仍发送响应数据；「信息泄露」表示 RST 之后仍有服务器数据。</li>
                                     <li><b>无法判定</b>：抓包为单边/缺握手时，无法确认阻断是否生效，不会误判为「未阻断」。</li>
                                 </ul>
                             </div>
@@ -562,6 +578,7 @@
             total: Number(report.total) || 0,
             reportText: report.report_text || '',
             modeName: report.mode_name || '',
+            mode: report.mode || '',
             scannerOnly: !!report.scanner_only,
             blocked: Number(report.blocked) || 0,
             notBlocked: Number(report.not_blocked) || 0,
@@ -705,7 +722,11 @@
 
     function updateExportButton() {
         const verification = reportData && reportData.verification;
-        el('exportBtn').disabled = busy || !(verification && verification.not_blocked > 0);
+        const leakMode = !!(verification && verification.mode === 'leak');
+        el('exportBtn').disabled = busy || leakMode || !(verification && verification.not_blocked > 0);
+        el('exportBtn').title = leakMode
+            ? '信息泄露检测模式不支持导出未阻断 PCAP'
+            : '';
     }
 
     // ---------------------------------------------------------------- 文件读取
@@ -765,7 +786,7 @@
                 ? 'syn_scan.pcap（内置示例：SYN 端口扫描 / 单边流）'
                 : 'ack_rest1.pcap（内置示例：NPatch ACK 阻断）';
             el('fileInfo').textContent = fileName + ' · ' + formatBytes(buffer.byteLength) + ' · 已就绪';
-            el('verifyMode').value = isScan ? '' : 'ack';
+            el('verifyMode').value = isScan ? '' : 'client_ack';
             setStatus('示例已加载，正在分析…');
             doAnalyze(false);
         } catch (error) {
@@ -974,8 +995,13 @@
         if (data.scan && data.scan.enabled === false) text += ' · 扫描检测已关闭';
         else if (data.scan && data.scan.detected) text += ' · 扫描 IP ' + data.scan.scanner_ip_count;
         if (data.verification) {
-            text += ' · ' + data.verification.mode_name + ' 已阻断 ' + data.verification.blocked +
-                '/' + (data.verification.blocked + data.verification.not_blocked);
+            if (data.verification.mode === 'leak') {
+                text += ' · ' + data.verification.mode_name + ' 未泄露 ' + data.verification.blocked +
+                    '/' + (data.verification.blocked + data.verification.not_blocked);
+            } else {
+                text += ' · ' + data.verification.mode_name + ' 已阻断 ' + data.verification.blocked +
+                    '/' + (data.verification.blocked + data.verification.not_blocked);
+            }
         }
         return text + '（' + snapshotName + '）';
     }
@@ -1077,8 +1103,11 @@
         }
         if (reportData.verification) {
             const verification = reportData.verification;
+            const leakMode = verification.mode === 'leak';
             meta.push('模式 <b class="accent">' + esc(verification.mode_name) + '</b>');
-            meta.push('阻断 <b>' + (verification.blocked || 0) + '</b> / 未阻断 <b>' + (verification.not_blocked || 0) + '</b>');
+            meta.push(leakMode
+                ? '未泄露 <b>' + (verification.blocked || 0) + '</b> / 信息泄露 <b>' + (verification.not_blocked || 0) + '</b>'
+                : '阻断 <b>' + (verification.blocked || 0) + '</b> / 未阻断 <b>' + (verification.not_blocked || 0) + '</b>');
             if (verification.unknown) meta.push('无法判定 <b>' + verification.unknown + '</b>');
         }
         meta.push('命中 <b>' + (reportData.matched_sessions || 0) + '</b>');
@@ -1093,6 +1122,10 @@
 
     function badgeForBlocking(blocking) {
         if (!blocking) return '<span class="badge">—</span>';
+        if (blocking.mode === 'leak') {
+            if (blocking.status === 'blocked') return '<span class="badge badge-ok">未泄露</span>';
+            if (blocking.status === 'not_blocked') return '<span class="badge badge-err">信息泄露</span>';
+        }
         const map = {
             blocked: ['badge-ok', '已阻断'],
             not_blocked: ['badge-err', '未阻断'],
@@ -1245,15 +1278,24 @@
             return;
         }
         body.innerHTML = verifyPage.entries.map(entry => {
-            const result = entry.blocked
-                ? '<span class="badge badge-ok">已阻断 ✓</span>'
-                : (entry.status === 'unknown'
-                    ? '<span class="badge badge-warn">无法判定 ?</span>'
-                    : (entry.status === 'not_applicable'
-                        ? '<span class="badge">不适用</span>'
-                        : '<span class="badge badge-err">未阻断 ✗</span>'));
+            const leakMode = verifyPage.mode === 'leak';
+            const result = leakMode
+                ? (entry.status === 'blocked'
+                    ? '<span class="badge badge-ok">未泄露 ✓</span>'
+                    : (entry.status === 'not_blocked'
+                        ? '<span class="badge badge-err">信息泄露 ✗</span>'
+                        : (entry.status === 'unknown'
+                            ? '<span class="badge badge-warn">无法判定 ?</span>'
+                            : '<span class="badge">不适用</span>')))
+                : (entry.blocked
+                    ? '<span class="badge badge-ok">已阻断 ✓</span>'
+                    : (entry.status === 'unknown'
+                        ? '<span class="badge badge-warn">无法判定 ?</span>'
+                        : (entry.status === 'not_applicable'
+                            ? '<span class="badge">不适用</span>'
+                            : '<span class="badge badge-err">未阻断 ✗</span>')));
             let signature = '';
-            if (entry.blocked) {
+            if (entry.blocked || (leakMode && entry.status === 'not_blocked')) {
                 const parts = [];
                 if (entry.matched_flags_text) parts.push('标志=' + entry.matched_flags_text);
                 if (entry.matched_window !== null && entry.matched_window !== undefined) parts.push('窗口=' + entry.matched_window);
@@ -1264,7 +1306,10 @@
                 if (entry.matched_to_client !== null && entry.matched_to_client !== undefined) {
                     parts.push(entry.matched_to_client ? '朝向客户端' : '朝向服务器');
                 }
-                if (parts.length) signature = '<div class="pf-sig">阻断报文: ' + esc(parts.join(' · ')) + '</div>';
+                if (parts.length) {
+                    signature = '<div class="pf-sig">' + (leakMode ? '匹配报文: ' : '阻断报文: ') +
+                        esc(parts.join(' · ')) + '</div>';
+                }
             }
             const confidence = entry.confidence ? '（可信度' + esc(entry.confidence) + '）' : '';
             return '<tr>' +
@@ -1453,6 +1498,10 @@
         if (!fileBytes) { setStatus('请先选择 PCAP 文件。', 'err'); return; }
         const verification = reportData && reportData.verification;
         if (!verification) { setStatus('请先在验证模式下完成分析。', 'err'); return; }
+        if (verification.mode === 'leak') {
+            setStatus('信息泄露检测模式不支持导出未阻断 PCAP。', 'err');
+            return;
+        }
         if (verification.not_blocked === 0) { setStatus('没有可导出的未阻断会话。'); return; }
         const snapshotName = analyzedFileName || fileName;
         // 导出必须复用分析时冻结的过滤条件，不能用用户后来改了但未重新分析的表单，

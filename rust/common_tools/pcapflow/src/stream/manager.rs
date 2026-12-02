@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn test_process_packet_verify_syn_blocking() {
         let config = StreamManagerConfig {
-            verify_blocking: Some(crate::types::stream::BlockingMode::Syn),
+            verify_blocking: Some(crate::types::stream::BlockingMode::ClientSyn),
             ..StreamManagerConfig::default()
         };
         let mut manager = StreamManager::new(config);

@@ -31,20 +31,6 @@ pub const DEFAULT_LIMIT: usize = 200;
 /// 单页上限的硬上限
 pub const MAX_LIMIT: usize = 5000;
 
-impl BlockingMode {
-    /// 解析查询串里的验证模式标识。
-    pub fn from_slug(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "one_way" | "oneway" | "one-way" | "单向阻断" => Self::OneWay,
-            "ack" | "ack_block" | "ack-block" | "ack阻断" => Self::Ack,
-            "syn" | "syn_block" | "syn-block" | "syn阻断" => Self::Syn,
-            "hijack" | "劫持" => Self::Hijack,
-            "web_scan" | "webscan" | "web-scan" | "web扫描" | "web扫描防护" => Self::WebScan,
-            _ => return None,
-        })
-    }
-}
-
 /// 分析选项
 #[derive(Debug, Clone)]
 pub struct AnalyzeOptions {
@@ -106,6 +92,8 @@ pub enum AnalyzeError {
     EmptyInput,
     #[error("导出未阻断流必须指定阻断验证模式")]
     MissingVerifyMode,
+    #[error("信息泄露检测模式不支持导出未阻断 PCAP")]
+    LeakNotExportable,
 }
 
 /// PCAP 文件级统计
@@ -668,13 +656,7 @@ fn build_verification(
     scanner_only: bool,
     warnings: &mut Vec<String>,
 ) -> VerificationReport {
-    let mode_code = match mode {
-        BlockingMode::OneWay => crate::session::BLOCKING_MODE_ONE_WAY,
-        BlockingMode::Ack => crate::session::BLOCKING_MODE_ACK,
-        BlockingMode::Syn => crate::session::BLOCKING_MODE_SYN,
-        BlockingMode::Hijack => crate::session::BLOCKING_MODE_HIJACK,
-        BlockingMode::WebScan => crate::session::BLOCKING_MODE_WEB_SCAN,
-    };
+    let mode_code = mode.code();
     let candidates: Vec<&SessionRecord> = sessions
         .iter()
         .filter(|session| filter.matches_record(session))
@@ -891,17 +873,27 @@ fn build_verification_text(
         let Some(blocking) = &session.blocking else {
             continue;
         };
+        let leak_mode = mode.is_leak();
         out.push_str(&format!(
             "会话 #{}  {}\n",
             session.session_id, session.legacy.flow_id
         ));
         out.push_str(&format!(
-            "  阻断结果: {}\n",
-            match blocking.status.as_str() {
-                "blocked" => "已阻断 ✓",
-                "not_blocked" => "未阻断 ✗",
-                "unknown" => "无法判定 ?",
-                _ => "不适用 -",
+            "  {}: {}\n",
+            if leak_mode {
+                "泄露检测结果"
+            } else {
+                "阻断结果"
+            },
+            match (leak_mode, blocking.status.as_str()) {
+                (true, "blocked") => "未泄露 ✓",
+                (true, "not_blocked") => "信息泄露 ✗",
+                (true, "unknown") => "无法判定 ?",
+                (true, _) => "不适用 -",
+                (false, "blocked") => "已阻断 ✓",
+                (false, "not_blocked") => "未阻断 ✗",
+                (false, "unknown") => "无法判定 ?",
+                (false, _) => "不适用 -",
             }
         ));
         out.push_str(&format!("  判定原因: {}\n", blocking.reason));
@@ -910,7 +902,12 @@ fn build_verification_text(
         }
         if blocking.status == "blocked" {
             out.push_str(&format!(
-                "  阻断报文: 标志位={} 窗口={} TTL={} IP-ID={} 方向={} 负载={}字节\n",
+                "  {}: 标志位={} 窗口={} TTL={} IP-ID={} 方向={} 负载={}字节\n",
+                if leak_mode {
+                    "匹配报文"
+                } else {
+                    "阻断报文"
+                },
                 blocking
                     .matched_flags_text
                     .clone()
@@ -962,8 +959,13 @@ fn build_verification_text(
     out.push_str("# 统计摘要:\n");
     out.push_str(&format!("# 进入验证范围: {}\n", total));
     out.push_str(&format!("# 可明确判定: {}\n", applicable));
-    out.push_str(&format!("# 已成功阻断: {}\n", blocked));
-    out.push_str(&format!("# 未成功阻断: {}\n", not_blocked));
+    if mode.is_leak() {
+        out.push_str(&format!("# 未泄露: {}\n", blocked));
+        out.push_str(&format!("# 信息泄露: {}\n", not_blocked));
+    } else {
+        out.push_str(&format!("# 已成功阻断: {}\n", blocked));
+        out.push_str(&format!("# 未成功阻断: {}\n", not_blocked));
+    }
     out.push_str(&format!("# 无法判定: {}\n", unknown));
     out.push_str(&format!("# 不适用: {}\n", not_applicable));
     out
@@ -975,17 +977,14 @@ pub fn export_not_blocked_pcap(
     options: &AnalyzeOptions,
 ) -> Result<ExportData, AnalyzeError> {
     let mode = options.verify_mode.ok_or(AnalyzeError::MissingVerifyMode)?;
+    if mode.is_leak() {
+        return Err(AnalyzeError::LeakNotExportable);
+    }
     let parsed = parse_file(bytes, true)?;
     let (sessions, _, scan_report) = run_sessions(&parsed, options, true);
     let scanner_only = options.scan_enabled && !scan_report.findings.is_empty();
 
-    let mode_code = match mode {
-        BlockingMode::OneWay => crate::session::BLOCKING_MODE_ONE_WAY,
-        BlockingMode::Ack => crate::session::BLOCKING_MODE_ACK,
-        BlockingMode::Syn => crate::session::BLOCKING_MODE_SYN,
-        BlockingMode::Hijack => crate::session::BLOCKING_MODE_HIJACK,
-        BlockingMode::WebScan => crate::session::BLOCKING_MODE_WEB_SCAN,
-    };
+    let mode_code = mode.code();
     let mut total = 0usize;
     let mut blocked = 0usize;
     let mut not_blocked = 0usize;
@@ -1175,6 +1174,169 @@ mod tests {
         ]
     }
 
+    fn blocking_scenario(
+        rst_to_client: bool,
+        rst_to_server: bool,
+        server_data_after: bool,
+    ) -> Vec<(u64, Vec<u8>)> {
+        let mut packets = handshake_packets();
+        packets.push((
+            1_000_300,
+            build_frame(
+                CLIENT,
+                SERVER,
+                CLIENT_PORT,
+                80,
+                101,
+                501,
+                PSH | ACK,
+                229,
+                64,
+                0,
+                b"GET / HTTP/1.1\r\n\r\n",
+            ),
+        ));
+        let mut timestamp = 1_000_400;
+        if rst_to_client {
+            packets.push((
+                timestamp,
+                build_frame(
+                    SERVER,
+                    CLIENT,
+                    80,
+                    CLIENT_PORT,
+                    501,
+                    101,
+                    RST,
+                    888,
+                    60,
+                    0,
+                    &[],
+                ),
+            ));
+            timestamp += 100;
+        }
+        if rst_to_server {
+            packets.push((
+                timestamp,
+                build_frame(
+                    CLIENT,
+                    SERVER,
+                    CLIENT_PORT,
+                    80,
+                    101,
+                    501,
+                    RST,
+                    888,
+                    64,
+                    0,
+                    &[],
+                ),
+            ));
+            timestamp += 100;
+        }
+        if server_data_after {
+            packets.push((
+                timestamp + 100,
+                build_frame(
+                    SERVER,
+                    CLIENT,
+                    80,
+                    CLIENT_PORT,
+                    501,
+                    101,
+                    PSH | ACK,
+                    229,
+                    64,
+                    0,
+                    b"HTTP/1.1 200 OK\r\n\r\n",
+                ),
+            ));
+        }
+        packets
+    }
+
+    fn verification_status(packets: &[(u64, Vec<u8>)], mode: BlockingMode) -> String {
+        let bytes = build_pcap(packets);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(mode);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        report
+            .verification
+            .expect("应有验证报告")
+            .entries
+            .first()
+            .map(|entry| entry.status.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn blocking_direction_and_stage_matrix_is_checked_independently() {
+        let client_rst = blocking_scenario(true, false, false);
+        let server_rst = blocking_scenario(false, true, false);
+        let both_rst = blocking_scenario(true, true, false);
+
+        assert_eq!(
+            verification_status(&client_rst, BlockingMode::ClientAck),
+            "blocked"
+        );
+        assert_eq!(
+            verification_status(&client_rst, BlockingMode::ServerAck),
+            "not_blocked"
+        );
+        assert_eq!(
+            verification_status(&client_rst, BlockingMode::BothAck),
+            "not_blocked"
+        );
+        assert_eq!(
+            verification_status(&client_rst, BlockingMode::ReflectAck),
+            "blocked"
+        );
+
+        assert_eq!(
+            verification_status(&server_rst, BlockingMode::ServerAck),
+            "blocked"
+        );
+        assert_eq!(
+            verification_status(&server_rst, BlockingMode::ClientAck),
+            "not_blocked"
+        );
+        assert_eq!(
+            verification_status(&both_rst, BlockingMode::BothAck),
+            "blocked"
+        );
+
+        // SYN 阶段不会把握手后的 RST 算作命中
+        assert_eq!(
+            verification_status(&client_rst, BlockingMode::ClientSyn),
+            "not_blocked"
+        );
+    }
+
+    #[test]
+    fn leak_mode_detects_server_data_after_reset() {
+        let leaked = blocking_scenario(true, false, true);
+        let no_leak = blocking_scenario(true, false, false);
+        let no_reset = blocking_scenario(false, false, true);
+
+        let bytes = build_pcap(&leaked);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::Leak);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.entries[0].status, "not_blocked");
+        assert!(verification.entries[0].reason.contains("信息泄露"));
+
+        assert_eq!(verification_status(&no_leak, BlockingMode::Leak), "blocked");
+        let bytes = build_pcap(&no_reset);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::Leak);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.not_applicable, 1);
+        assert!(verification.entries.is_empty());
+    }
+
     #[test]
     fn verification_only_covers_scanner_source_ips_when_scan_detected() {
         let scanner = [10, 0, 0, 9];
@@ -1201,7 +1363,7 @@ mod tests {
         packets.extend(handshake_packets());
         let bytes = build_pcap(&packets);
         let mut options = AnalyzeOptions::default();
-        options.verify_mode = Some(BlockingMode::Ack);
+        options.verify_mode = Some(BlockingMode::ClientAck);
         let report = analyze_bytes(&bytes, &options).expect("分析失败");
         assert!(report.scan.detected);
         assert_eq!(report.scan.scanner_ip_count, 1);
@@ -1340,14 +1502,14 @@ mod tests {
         packets.push((1_000_300, npatch(501, 101, RST, &[])));
         let bytes = build_pcap(&packets);
         let mut options = AnalyzeOptions::default();
-        options.verify_mode = Some(BlockingMode::Ack);
+        options.verify_mode = Some(BlockingMode::ClientAck);
         let report = analyze_bytes(&bytes, &options).expect("分析失败");
         let verification = report.verification.expect("应有阻断验证报告");
         assert_eq!(verification.total, 1);
         assert_eq!(verification.blocked, 1);
         assert_eq!(verification.not_blocked, 0);
         assert!(verification.entries[0].blocked);
-        assert!(verification.entries[0].reason.contains("ACK 阻断"));
+        assert!(verification.entries[0].reason.contains("ACK"));
         assert_eq!(verification.entries[0].matched_window, Some(888));
         assert!(verification.report_text.contains("已成功阻断: 1"));
     }
@@ -1362,7 +1524,7 @@ mod tests {
         packets.push((1_000_400, server(501, 119, PSH | ACK, b"HTTP/1.1 200 OK")));
         let bytes = build_pcap(&packets);
         let mut options = AnalyzeOptions::default();
-        options.verify_mode = Some(BlockingMode::Ack);
+        options.verify_mode = Some(BlockingMode::ClientAck);
         let report = analyze_bytes(&bytes, &options).expect("分析失败");
         let verification = report.verification.expect("应有阻断验证报告");
         assert_eq!(verification.total, 1);

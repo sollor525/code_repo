@@ -56,15 +56,19 @@
   `cache_id` 并留空请求体，服务端复用已解析结果（≤16 MiB 文件才会返回 id）。
 - 分析：`scan=0` 关闭扫描；`scan_window_ms`、`scan_*_threshold` 覆盖 NPatch V1 阈值；
   `idle_timeout_ms` 启用空闲切分；`verbose=1` 输出完整 JSON/CSV
-- 阻断验证：`verify_mode=one_way|ack|syn|hijack|web_scan`；扫描检测命中时只验证
-  扫描源 IP 的会话（响应 `verification.scanner_only=true`），非扫描客户端不进入验证列表；
-  显式 `scan=0` 关闭扫描时按全部会话验证；结果 `blocked/not_blocked/unknown/not_applicable`，
-  抓包不完整时 `unknown`，不会伪装成 `not_blocked`。
+- 阻断验证：`verify_mode=<方向>_<阶段>`，方向 `client|server|both|reflect`，阶段
+  `syn|ack|hijack`（如 `reflect_syn` 默认、`both_ack`、`server_hijack`）；`reflect` 为任一
+  方向命中，`both` 要求两个方向都命中。另有 `verify_mode=leak` 信息泄露检测：客户端收到
+  NPatch RST 后服务器是否仍发送响应数据（`blocked`=未泄露，`not_blocked`=信息泄露）。
+  扫描检测命中时只验证扫描源 IP 的会话（响应 `verification.scanner_only=true`），非扫描
+  客户端不进入验证列表；显式 `scan=0` 关闭扫描时按全部会话验证；结果
+  `blocked/not_blocked/unknown/not_applicable`，抓包不完整时 `unknown`，不会伪装成
+  `not_blocked`。`leak` 模式不支持导出 PCAP。
 
 响应包含 `file`、`summary`、`sessions`（当前页）、`scan`、可选 `verification`、
 `matched_sessions`、`returned_sessions`、`page/page_count/page_size`、`json_text`、
-`csv_text`、`warnings`、`cache_id`。`export` 返回 `filename/path/size/total/blocked/not_blocked/
-unknown/exported_packets/linktype`。
+`csv_text`、`warnings`、`cache_id`。`export` 返回 `filename/path/size/scanner_only/total/
+blocked/not_blocked/unknown/exported_packets/linktype`。
 
 ## 保存与默认目录
 

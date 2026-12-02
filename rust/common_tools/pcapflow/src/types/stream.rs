@@ -108,55 +108,267 @@ pub fn is_npatch_window(window: Option<u16>) -> bool {
         || (w > NPATCH_RST_WINDOW_SIZE_HOST && w % NPATCH_RST_WINDOW_SIZE_HOST == 0))
 }
 
-/// NPatch 阻断方式
+/// NPatch 阻断方向
 ///
-/// 对应 NPatch 设备的阻断/防护策略，用于选择验证逻辑。
+/// 与阻断阶段组合成完整的验证模式。方向按 NPatch 注入报文的**目的端**区分：
+/// - `Client`：只向客户端方向注入；
+/// - `Server`：只向服务器方向注入；
+/// - `Both`：客户端、服务器两个方向都必须出现阻断报文；
+/// - `Reflect`：NPatch 默认的反射阻断，任一方向出现注入报文即可。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockingDirection {
+    Client,
+    Server,
+    Both,
+    Reflect,
+}
+
+impl BlockingDirection {
+    pub fn name_cn(self) -> &'static str {
+        match self {
+            Self::Client => "单向 client 阻断",
+            Self::Server => "单向 server 阻断",
+            Self::Both => "双向阻断",
+            Self::Reflect => "反弹阻断",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Server => "server",
+            Self::Both => "both",
+            Self::Reflect => "reflect",
+        }
+    }
+}
+
+/// NPatch 阻断阶段
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockingStage {
+    /// 三次握手完成前
+    Syn,
+    /// 三次握手完成后、服务器返回有效数据前
+    Ack,
+    /// 客户端发出请求后，用伪造 PSH/ACK 冒充服务器响应
+    Hijack,
+}
+
+impl BlockingStage {
+    pub fn name_cn(self) -> &'static str {
+        match self {
+            Self::Syn => "SYN 阶段",
+            Self::Ack => "ACK 阶段",
+            Self::Hijack => "Hijack 阶段",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Syn => "syn",
+            Self::Ack => "ack",
+            Self::Hijack => "hijack",
+        }
+    }
+}
+
+/// NPatch 阻断/验证方式
+///
+/// 参考 NPatch 的「阻断方向 + 阻断阶段」设计：四个方向（单向 client、单向 server、
+/// 双向、反弹）与三个阶段（SYN、ACK、Hijack）组合；另外提供独立的
+/// `Leak` 模式，仅检查服务器在客户端收到 RST 后是否仍返回数据（信息泄露）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockingMode {
-    /// ACK 阻断：三次握手完成后注入 RST(win888)
-    Ack,
-    /// SYN 阻断：握手完成前注入 RST(win888)
-    Syn,
-    /// Hijack 劫持：注入带伪造负载的 PSH/ACK(win888) 冒充服务器响应
-    Hijack,
-    /// Web 扫描防护：对 web 端口流在客户端请求后注入 RST 或 hijack 报文
-    WebScan,
-    /// 单向阻断（通用）：服务器返回有效数据前，NPatch 已注入 RST 或 hijack 报文
-    OneWay,
+    ClientSyn,
+    ServerSyn,
+    BothSyn,
+    ReflectSyn,
+    ClientAck,
+    ServerAck,
+    BothAck,
+    ReflectAck,
+    ClientHijack,
+    ServerHijack,
+    BothHijack,
+    ReflectHijack,
+    /// 仅检测信息泄露：客户端收到 NPatch RST 后，服务器是否仍发送响应数据
+    Leak,
 }
 
 impl BlockingMode {
-    /// 模式的中文名称
-    pub fn name_cn(&self) -> &'static str {
+    pub fn direction(self) -> Option<BlockingDirection> {
+        Some(match self {
+            Self::ClientSyn | Self::ClientAck | Self::ClientHijack => BlockingDirection::Client,
+            Self::ServerSyn | Self::ServerAck | Self::ServerHijack => BlockingDirection::Server,
+            Self::BothSyn | Self::BothAck | Self::BothHijack => BlockingDirection::Both,
+            Self::ReflectSyn | Self::ReflectAck | Self::ReflectHijack => BlockingDirection::Reflect,
+            Self::Leak => return None,
+        })
+    }
+
+    pub fn stage(self) -> Option<BlockingStage> {
+        Some(match self {
+            Self::ClientSyn | Self::ServerSyn | Self::BothSyn | Self::ReflectSyn => {
+                BlockingStage::Syn
+            }
+            Self::ClientAck | Self::ServerAck | Self::BothAck | Self::ReflectAck => {
+                BlockingStage::Ack
+            }
+            Self::ClientHijack | Self::ServerHijack | Self::BothHijack | Self::ReflectHijack => {
+                BlockingStage::Hijack
+            }
+            Self::Leak => return None,
+        })
+    }
+
+    pub fn is_leak(self) -> bool {
+        matches!(self, Self::Leak)
+    }
+
+    /// 解析查询串里的验证模式标识。
+    ///
+    /// 新格式为 `<方向>_<阶段>`（如 `reflect_syn`、`both_ack`）；
+    /// 兼容旧的 `one_way / ack / syn / hijack / web_scan` 写法。
+    pub fn from_slug(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        Some(match normalized.as_str() {
+            "client_syn" | "client+syn" | "单向client_syn" => Self::ClientSyn,
+            "server_syn" | "server+syn" | "单向server_syn" => Self::ServerSyn,
+            "both_syn" | "both+syn" | "双向_syn" => Self::BothSyn,
+            "reflect_syn" | "reflect+syn" | "反弹_syn" | "one_way" | "oneway" => Self::ReflectSyn,
+            "client_ack" | "client+ack" | "单向client_ack" | "ack" => Self::ClientAck,
+            "server_ack" | "server+ack" | "单向server_ack" => Self::ServerAck,
+            "both_ack" | "both+ack" | "双向_ack" => Self::BothAck,
+            "reflect_ack" | "reflect+ack" | "反弹_ack" => Self::ReflectAck,
+            "client_hijack"
+            | "client+hijack"
+            | "单向client_hijack"
+            | "hijack"
+            | "web_scan"
+            | "webscan" => Self::ClientHijack,
+            "server_hijack" | "server+hijack" | "单向server_hijack" => Self::ServerHijack,
+            "both_hijack" | "both+hijack" | "双向_hijack" => Self::BothHijack,
+            "reflect_hijack" | "reflect+hijack" | "反弹_hijack" => Self::ReflectHijack,
+            "leak" | "info_leak" | "leak_check" | "信息泄露" | "信息泄露检测" => {
+                Self::Leak
+            }
+            // 旧模式：SYN 阻断等价于 client+syn
+            "syn" | "syn_block" | "syn-block" => Self::ClientSyn,
+            _ => return None,
+        })
+    }
+
+    /// 稳定编码，供紧凑 SessionRecord 使用。
+    pub fn code(self) -> u8 {
         match self {
-            Self::Ack => "ACK 阻断",
-            Self::Syn => "SYN 阻断",
-            Self::Hijack => "Hijack 劫持",
-            Self::WebScan => "Web 扫描防护",
-            Self::OneWay => "单向阻断",
+            Self::ClientSyn => 1,
+            Self::ServerSyn => 2,
+            Self::BothSyn => 3,
+            Self::ReflectSyn => 4,
+            Self::ClientAck => 5,
+            Self::ServerAck => 6,
+            Self::BothAck => 7,
+            Self::ReflectAck => 8,
+            Self::ClientHijack => 9,
+            Self::ServerHijack => 10,
+            Self::BothHijack => 11,
+            Self::ReflectHijack => 12,
+            Self::Leak => 13,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::ClientSyn,
+            2 => Self::ServerSyn,
+            3 => Self::BothSyn,
+            4 => Self::ReflectSyn,
+            5 => Self::ClientAck,
+            6 => Self::ServerAck,
+            7 => Self::BothAck,
+            8 => Self::ReflectAck,
+            9 => Self::ClientHijack,
+            10 => Self::ServerHijack,
+            11 => Self::BothHijack,
+            12 => Self::ReflectHijack,
+            13 => Self::Leak,
+            _ => return None,
+        })
+    }
+
+    /// 模式的中文名称
+    pub fn name_cn(self) -> &'static str {
+        match self {
+            Self::ClientSyn => "单向 client 阻断 + SYN",
+            Self::ServerSyn => "单向 server 阻断 + SYN",
+            Self::BothSyn => "双向阻断 + SYN",
+            Self::ReflectSyn => "反弹阻断 + SYN",
+            Self::ClientAck => "单向 client 阻断 + ACK",
+            Self::ServerAck => "单向 server 阻断 + ACK",
+            Self::BothAck => "双向阻断 + ACK",
+            Self::ReflectAck => "反弹阻断 + ACK",
+            Self::ClientHijack => "单向 client 阻断 + Hijack",
+            Self::ServerHijack => "单向 server 阻断 + Hijack",
+            Self::BothHijack => "双向阻断 + Hijack",
+            Self::ReflectHijack => "反弹阻断 + Hijack",
+            Self::Leak => "信息泄露检测",
         }
     }
 
     /// 模式的简短英文标识（用于导出文件名等）
-    pub fn slug(&self) -> &'static str {
+    pub fn slug(self) -> &'static str {
         match self {
-            Self::Ack => "ack",
-            Self::Syn => "syn",
-            Self::Hijack => "hijack",
-            Self::WebScan => "web_scan",
-            Self::OneWay => "one_way",
+            Self::ClientSyn => "client_syn",
+            Self::ServerSyn => "server_syn",
+            Self::BothSyn => "both_syn",
+            Self::ReflectSyn => "reflect_syn",
+            Self::ClientAck => "client_ack",
+            Self::ServerAck => "server_ack",
+            Self::BothAck => "both_ack",
+            Self::ReflectAck => "reflect_ack",
+            Self::ClientHijack => "client_hijack",
+            Self::ServerHijack => "server_hijack",
+            Self::BothHijack => "both_hijack",
+            Self::ReflectHijack => "reflect_hijack",
+            Self::Leak => "leak",
         }
     }
 
     /// 模式判定标准的说明文字
-    pub fn description(&self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
-            Self::Ack => "三次握手完成后，服务器返回有效数据前，向客户端注入 RST(窗口888)",
-            Self::Syn => "三次握手完成前，向客户端注入 RST(窗口888)",
-            Self::Hijack => "握手完成、客户端发出请求后，向客户端注入带伪造负载的 PSH/ACK(窗口888)",
-            Self::WebScan => "web 端口流在客户端发出请求后，向客户端注入 RST 或 PSH/ACK(窗口888)",
-            Self::OneWay => {
-                "服务器返回有效数据前，NPatch 已向客户端注入 RST 或 hijack 报文(窗口888)"
+            Self::ClientSyn => "仅向客户端方向注入 RST(窗口888)，且需在三次握手完成前命中",
+            Self::ServerSyn => "仅向服务器方向注入 RST(窗口888)，且需在三次握手完成前命中",
+            Self::BothSyn => "客户端、服务器两个方向都要出现 RST(窗口888)，且需在三次握手完成前",
+            Self::ReflectSyn => {
+                "NPatch 反弹阻断：客户端或服务器任一方向出现 RST(窗口888)，且在三次握手完成前"
+            }
+            Self::ClientAck => {
+                "仅向客户端方向注入 RST(窗口888)，且在三次握手完成后、服务器返回有效数据前"
+            }
+            Self::ServerAck => {
+                "仅向服务器方向注入 RST(窗口888)，且在三次握手完成后、服务器返回有效数据前"
+            }
+            Self::BothAck => {
+                "客户端、服务器两个方向都要出现 RST(窗口888)，且在三握手完成后、服务器返回有效数据前"
+            }
+            Self::ReflectAck => {
+                "NPatch 反弹阻断：任一方向出现 RST(窗口888)，且在三握手完成后、服务器返回有效数据前"
+            }
+            Self::ClientHijack => {
+                "仅向客户端方向注入带伪造负载的 PSH/ACK(窗口888)，在客户端请求后、服务器响应前"
+            }
+            Self::ServerHijack => {
+                "仅向服务器方向注入带伪造负载的 PSH/ACK(窗口888)，在客户端请求后、服务器响应前"
+            }
+            Self::BothHijack => {
+                "客户端、服务器两个方向都要出现 PSH/ACK(窗口888) 伪造报文"
+            }
+            Self::ReflectHijack => {
+                "NPatch 反弹阻断：任一方向出现 PSH/ACK(窗口888) 伪造报文"
+            }
+            Self::Leak => {
+                "仅检测信息泄露：客户端收到 NPatch RST(窗口888) 后，服务器是否仍发送响应数据"
             }
         }
     }
@@ -825,53 +1037,40 @@ impl TcpStream {
         let server_replied = self.server_first_data_time.is_some();
         let client_requested = self.client_first_data_time.is_some();
 
-        let hit = match mode {
-            BlockingMode::Syn => (is_rst && win888 && !handshake_done)
-                .then(|| "SYN 阻断成功：三次握手完成前收到 RST(窗口888)".to_string()),
-            BlockingMode::Ack => {
-                (is_rst && win888 && handshake_done && !server_replied).then(|| {
-                    "ACK 阻断成功：三次握手完成后、服务器返回有效数据前收到 RST(窗口888)"
-                        .to_string()
-                })
-            }
-            BlockingMode::Hijack => {
-                if is_hijack && win888 && handshake_done && client_requested && !server_replied {
-                    let confidence = HijackConfidence::from_signatures(
-                        packet.ip_ttl == Some(NPATCH_HIJACK_TTL),
-                        is_npatch_hijack_ip_id(packet.ip_id),
-                    );
-                    self.verification.confidence = Some(confidence);
-                    Some(format!(
-                        "Hijack 成功：向客户端注入 PSH/ACK(窗口888) 伪造响应（可信度{}）",
-                        confidence.name_cn()
-                    ))
-                } else {
-                    None
+        let direction = mode.direction().unwrap_or(BlockingDirection::Reflect);
+        let stage = mode.stage().unwrap_or(BlockingStage::Syn);
+        let hit = if matches!(
+            direction,
+            BlockingDirection::Server | BlockingDirection::Both
+        ) {
+            // 旧 StreamManager 只观察客户端方向；server/both 由离线 session 判定。
+            None
+        } else {
+            match stage {
+                BlockingStage::Syn => (is_rst && win888 && !handshake_done)
+                    .then(|| "SYN 阻断成功：三次握手完成前收到 RST(窗口888)".to_string()),
+                BlockingStage::Ack => {
+                    (is_rst && win888 && handshake_done && !server_replied).then(|| {
+                        "ACK 阻断成功：三次握手完成后、服务器返回有效数据前收到 RST(窗口888)"
+                            .to_string()
+                    })
                 }
-            }
-            BlockingMode::WebScan => (self.is_web_flow()
-                && win888
-                && client_requested
-                && !server_replied
-                && (is_rst || is_hijack))
-                .then(|| {
-                    let kind = if is_rst {
-                        "RST(窗口888)"
+                BlockingStage::Hijack => {
+                    if is_hijack && win888 && handshake_done && client_requested && !server_replied
+                    {
+                        let confidence = HijackConfidence::from_signatures(
+                            packet.ip_ttl == Some(NPATCH_HIJACK_TTL),
+                            is_npatch_hijack_ip_id(packet.ip_id),
+                        );
+                        self.verification.confidence = Some(confidence);
+                        Some(format!(
+                            "Hijack 成功：向客户端注入 PSH/ACK(窗口888) 伪造响应（可信度{}）",
+                            confidence.name_cn()
+                        ))
                     } else {
-                        "PSH/ACK(窗口888)"
-                    };
-                    format!("Web 扫描防护成功：客户端请求后向客户端注入 {}", kind)
-                }),
-            // 协议栈层面的通用判定：服务器返回有效数据前（server_first_data_time
-            // 已排除 NPatch 注入报文），收到窗口888 的 RST 或 hijack 即算阻断成功
-            BlockingMode::OneWay => {
-                (win888 && (is_rst || is_hijack) && !server_replied).then(|| {
-                    let kind = if is_rst { "RST" } else { "hijack(PSH/ACK)" };
-                    format!(
-                        "单向阻断成功：服务器返回有效数据前，NPatch 已注入 {}(窗口888)",
-                        kind
-                    )
-                })
+                        None
+                    }
+                }
             }
         };
 
@@ -888,19 +1087,19 @@ impl TcpStream {
         if self.flow_key.protocol() != 6 || self.stats.packet_count == 0 {
             return false;
         }
-        match mode {
+        match mode.stage() {
             // 见过客户端 SYN 即在范围内
-            BlockingMode::Syn => self.connection.handshake.client_syn,
+            Some(BlockingStage::Syn) => self.connection.handshake.client_syn,
             // 三次握手已完成
-            BlockingMode::Ack => self.connection.handshake.is_complete(),
+            Some(BlockingStage::Ack) => self.connection.handshake.is_complete(),
             // 握手完成且客户端发出过请求
-            BlockingMode::Hijack => {
+            Some(BlockingStage::Hijack) => {
                 self.connection.handshake.is_complete() && self.client_first_data_time.is_some()
             }
-            // web 端口流且客户端发出过请求
-            BlockingMode::WebScan => self.is_web_flow() && self.client_first_data_time.is_some(),
-            // 客户端发起过连接（见过 SYN）即在范围内
-            BlockingMode::OneWay => self.connection.handshake.client_syn,
+            // 信息泄露检测依赖完整握手和客户端请求
+            None => {
+                self.connection.handshake.is_complete() && self.client_first_data_time.is_some()
+            }
         }
     }
 }
@@ -913,6 +1112,34 @@ mod tests {
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn blocking_mode_parses_direction_and_stage() {
+        assert_eq!(
+            BlockingMode::from_slug("reflect_syn"),
+            Some(BlockingMode::ReflectSyn)
+        );
+        assert_eq!(
+            BlockingMode::from_slug("both_ack"),
+            Some(BlockingMode::BothAck)
+        );
+        assert_eq!(
+            BlockingMode::from_slug("server_hijack"),
+            Some(BlockingMode::ServerHijack)
+        );
+        assert_eq!(BlockingMode::from_slug("leak"), Some(BlockingMode::Leak));
+        assert_eq!(
+            BlockingMode::from_slug("ack"),
+            Some(BlockingMode::ClientAck)
+        );
+        assert_eq!(BlockingMode::from_slug("nope"), None);
+        assert_eq!(
+            BlockingMode::ReflectSyn.direction(),
+            Some(BlockingDirection::Reflect)
+        );
+        assert_eq!(BlockingMode::ReflectSyn.stage(), Some(BlockingStage::Syn));
+        assert!(BlockingMode::Leak.is_leak());
     }
 
     /// BUG-4：握手计时应在握手完成时被填充。
@@ -1072,13 +1299,13 @@ mod tests {
 
         // 首个 RST(win888) 命中
         let rst1 = vpkt(1000, true, 0x04, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&rst1, BlockingMode::Ack);
+        stream.verify_blocking(&rst1, BlockingMode::ClientAck);
         assert!(stream.verification.blocked);
         assert_eq!(stream.verification.matched_timestamp, Some(1000));
 
         // 之后的报文不应覆盖首个命中结果
         let rst2 = vpkt(2000, true, 0x04, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&rst2, BlockingMode::Ack);
+        stream.verify_blocking(&rst2, BlockingMode::ClientAck);
         assert_eq!(
             stream.verification.matched_timestamp,
             Some(1000),
@@ -1094,7 +1321,7 @@ mod tests {
 
         // PSH|ACK、win888、朝客户端，但负载为空 —— 不应判为 hijack
         let empty = vpkt(1000, true, 0x18, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&empty, BlockingMode::Hijack);
+        stream.verify_blocking(&empty, BlockingMode::ClientHijack);
         assert!(
             !stream.verification.blocked,
             "空负载的 PSH/ACK 不应判为 hijack"
@@ -1102,7 +1329,7 @@ mod tests {
 
         // 带负载则应命中
         let with_payload = vpkt(1100, true, 0x18, 888, Some(60), Some(0x8866), 3);
-        stream.verify_blocking(&with_payload, BlockingMode::Hijack);
+        stream.verify_blocking(&with_payload, BlockingMode::ClientHijack);
         assert!(stream.verification.blocked);
         assert_eq!(stream.verification.confidence, Some(HijackConfidence::High));
     }
@@ -1115,7 +1342,7 @@ mod tests {
         stream.server_first_data_time = Some(900);
 
         let rst = vpkt(1000, true, 0x04, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&rst, BlockingMode::Ack);
+        stream.verify_blocking(&rst, BlockingMode::ClientAck);
         assert!(
             !stream.verification.blocked,
             "服务器已响应后收到的 RST 不应判为 ACK 阻断"
@@ -1128,7 +1355,7 @@ mod tests {
         mark_handshake_complete(&mut stream);
         // 普通窗口的 RST —— 不是 NPatch 注入
         let rst = vpkt(1000, true, 0x04, 64240, Some(64), Some(0), 0);
-        stream.verify_blocking(&rst, BlockingMode::Ack);
+        stream.verify_blocking(&rst, BlockingMode::ClientAck);
         assert!(!stream.verification.blocked, "普通窗口的 RST 不应判为阻断");
     }
 
@@ -1138,7 +1365,7 @@ mod tests {
         mark_handshake_complete(&mut stream);
         // 服务器尚未返回有效数据，收到 NPatch RST(win888)
         let rst = vpkt(1000, true, 0x04, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&rst, BlockingMode::OneWay);
+        stream.verify_blocking(&rst, BlockingMode::ReflectAck);
         assert!(
             stream.verification.blocked,
             "服务器响应前的 RST 应判为单向阻断成功"
@@ -1153,7 +1380,7 @@ mod tests {
         stream.server_first_data_time = Some(900);
         // 之后才收到 NPatch RST(win888) —— 来晚了
         let rst = vpkt(1000, true, 0x04, 888, Some(60), Some(0x8866), 0);
-        stream.verify_blocking(&rst, BlockingMode::OneWay);
+        stream.verify_blocking(&rst, BlockingMode::ReflectAck);
         assert!(
             !stream.verification.blocked,
             "服务器已返回有效数据后，RST 不应判为单向阻断成功"

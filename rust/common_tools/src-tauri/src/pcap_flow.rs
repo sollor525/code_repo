@@ -278,7 +278,9 @@ impl PcapFlowQuery {
             "" | "off" | "none" | "0" | "false" => None,
             other => Some(BlockingMode::from_slug(other).ok_or_else(|| {
                 format!(
-                    "无效的验证模式: {}（可选 one_way / ack / syn / hijack / web_scan）",
+                    "无效的验证模式: {}（可选 client_syn / server_syn / both_syn / reflect_syn、\
+                     client_ack / server_ack / both_ack / reflect_ack、\
+                     client_hijack / server_hijack / both_hijack / reflect_hijack、leak）",
                     other
                 )
             })?),
@@ -380,6 +382,7 @@ fn parse_protocol(value: &str) -> Result<Option<u8>, String> {
 }
 
 /// 导出未阻断流的 PCAP 到目录（默认用户下载目录/common_tools）。
+#[derive(Debug)]
 pub struct ExportOutcome {
     pub filename: String,
     pub path: String,
@@ -413,6 +416,9 @@ impl ExportOutcome {
 /// 分析并导出「未成功阻断」的流为 PCAP，写到 `output_dir` / `filename`。
 pub fn export_to_dir(bytes: &[u8], query: &PcapFlowQuery) -> Result<ExportOutcome, String> {
     let options = query.to_options()?;
+    if options.verify_mode.is_some_and(BlockingMode::is_leak) {
+        return Err("信息泄露检测模式不支持导出未阻断 PCAP".to_string());
+    }
     let data = export_not_blocked_pcap(bytes, &options).map_err(|error| error.to_string())?;
     if data.not_blocked == 0 {
         return Err("没有未阻断的流，无需导出 PCAP".to_string());
@@ -457,7 +463,7 @@ mod tests {
         query.sort = "packet_count".to_string();
         query.desc = true;
         let options = query.to_options().expect("参数应合法");
-        assert_eq!(options.verify_mode, Some(BlockingMode::Ack));
+        assert_eq!(options.verify_mode, Some(BlockingMode::ClientAck));
         assert_eq!(options.filter.protocol, Some(6));
         assert_eq!(options.sort, SortField::PacketCount);
         assert_eq!(options.sort_order, SortOrder::Descending);
@@ -536,6 +542,15 @@ mod tests {
         assert_eq!(second.matched_sessions, first.matched_sessions);
         assert_eq!(second.returned_sessions, 1);
         assert_eq!(second.page, 2);
+    }
+
+    #[test]
+    fn export_rejects_leak_mode() {
+        const SAMPLE: &[u8] = include_bytes!("../../static/fixtures/ack_rest1.pcap");
+        let mut query = PcapFlowQuery::default();
+        query.verify_mode = "leak".to_string();
+        let error = export_to_dir(SAMPLE, &query).expect_err("leak 模式不应允许导出");
+        assert!(error.contains("信息泄露"));
     }
 
     #[test]

@@ -22,7 +22,8 @@ use crate::report::{
 };
 use crate::types::flow::FlowKey;
 use crate::types::stream::{
-    is_npatch_hijack_ip_id, is_npatch_window, BlockingMode, HijackConfidence, NPATCH_HIJACK_TTL,
+    is_npatch_hijack_ip_id, is_npatch_window, BlockingDirection, BlockingMode, BlockingStage,
+    HijackConfidence, NPATCH_HIJACK_TTL,
 };
 use crate::types::{PacketInfo, TcpFlags};
 
@@ -302,12 +303,6 @@ pub struct BlockingRecord {
     pub matched_payload_len: Option<u32>,
 }
 
-pub const BLOCKING_MODE_ONE_WAY: u8 = 1;
-pub const BLOCKING_MODE_ACK: u8 = 2;
-pub const BLOCKING_MODE_SYN: u8 = 3;
-pub const BLOCKING_MODE_HIJACK: u8 = 4;
-pub const BLOCKING_MODE_WEB_SCAN: u8 = 5;
-
 pub const BLOCK_STATUS_BLOCKED: u8 = 0;
 pub const BLOCK_STATUS_NOT_BLOCKED: u8 = 1;
 pub const BLOCK_STATUS_UNKNOWN: u8 = 2;
@@ -326,6 +321,8 @@ pub const BLOCK_REASON_UNKNOWN: u8 = 9;
 pub const BLOCK_REASON_NOT_APPLICABLE: u8 = 10;
 pub const BLOCK_REASON_NON_TCP: u8 = 11;
 pub const BLOCK_REASON_ORIENTATION_UNKNOWN: u8 = 12;
+pub const BLOCK_REASON_LEAK: u8 = 13;
+pub const BLOCK_REASON_NO_LEAK: u8 = 14;
 
 /// 会话状态码
 const STATE_CLOSED: u8 = 0;
@@ -386,44 +383,33 @@ fn protocol_name(protocol: u8) -> &'static str {
 }
 
 fn blocking_mode_code(mode: &str) -> u8 {
-    match mode {
-        "one_way" => 1,
-        "ack" => 2,
-        "syn" => 3,
-        "hijack" => 4,
-        "web_scan" => 5,
-        _ => 0,
-    }
+    BlockingMode::from_slug(mode)
+        .map(BlockingMode::code)
+        .unwrap_or(0)
 }
 
 fn blocking_mode_slug(code: u8) -> &'static str {
-    match code {
-        1 => "one_way",
-        2 => "ack",
-        3 => "syn",
-        4 => "hijack",
-        5 => "web_scan",
-        _ => "ack",
-    }
+    BlockingMode::from_code(code)
+        .map(BlockingMode::slug)
+        .unwrap_or("reflect_syn")
 }
 
 fn blocking_mode_name(code: u8) -> &'static str {
-    match code {
-        1 => "单向阻断",
-        2 => "ACK 阻断",
-        3 => "SYN 阻断",
-        4 => "Hijack 劫持",
-        5 => "Web 扫描防护",
-        _ => "阻断验证",
-    }
+    BlockingMode::from_code(code)
+        .map(BlockingMode::name_cn)
+        .unwrap_or("反弹阻断 + SYN")
 }
 
 fn blocking_reason_code(reason: &str) -> u8 {
-    if reason.starts_with("SYN 阻断成功") {
+    if reason.contains("信息泄露") {
+        BLOCK_REASON_LEAK
+    } else if reason.contains("未泄露") {
+        BLOCK_REASON_NO_LEAK
+    } else if reason.starts_with("SYN 阻断成功") || reason.contains("+ SYN 成功") {
         BLOCK_REASON_SYN
-    } else if reason.starts_with("ACK 阻断成功") {
+    } else if reason.starts_with("ACK 阻断成功") || reason.contains("+ ACK 成功") {
         BLOCK_REASON_ACK
-    } else if reason.starts_with("Hijack 成功") {
+    } else if reason.starts_with("Hijack 成功") || reason.contains("+ Hijack 成功") {
         BLOCK_REASON_HIJACK
     } else if reason.starts_with("Web 扫描防护成功") {
         if reason.contains("PSH/ACK") {
@@ -437,7 +423,7 @@ fn blocking_reason_code(reason: &str) -> u8 {
         } else {
             BLOCK_REASON_ONE_WAY_RST
         }
-    } else if reason.starts_with("未检测到阻断报文") {
+    } else if reason.starts_with("未检测到阻断报文") || reason.contains("未完成") {
         BLOCK_REASON_NOT_BLOCKED
     } else if reason.starts_with("抓包不完整") {
         BLOCK_REASON_UNKNOWN
@@ -895,12 +881,11 @@ fn blocking_reason_text(
     capture_reasons: &[String],
 ) -> String {
     match blocking.reason {
-        BLOCK_REASON_SYN => "SYN 阻断成功：三次握手完成前收到 RST(窗口888)".to_string(),
-        BLOCK_REASON_ACK => {
-            "ACK 阻断成功：三次握手完成后、服务器返回有效数据前收到 RST(窗口888)".to_string()
-        }
+        BLOCK_REASON_SYN => format!("{} 成功：SYN 阶段命中 RST(窗口888)", mode_name),
+        BLOCK_REASON_ACK => format!("{} 成功：ACK 阶段命中 RST(窗口888)", mode_name),
         BLOCK_REASON_HIJACK => format!(
-            "Hijack 成功：向客户端注入 PSH/ACK(窗口888) 伪造响应（可信度{}）",
+            "{} 成功：Hijack 阶段命中 PSH/ACK(窗口888)（可信度{}）",
+            mode_name,
             blocking_confidence_name(blocking.confidence).unwrap_or("低")
         ),
         BLOCK_REASON_WEB_RST => {
@@ -925,6 +910,8 @@ fn blocking_reason_text(
                 .unwrap_or_else(|| "缺少该模式所需的关键报文".to_string())
         ),
         BLOCK_REASON_NON_TCP => "非 TCP 会话不参与 NPatch 阻断验证".to_string(),
+        BLOCK_REASON_LEAK => "信息泄露：客户端收到 RST 后服务器仍发送响应数据".to_string(),
+        BLOCK_REASON_NO_LEAK => "未泄露：客户端收到 RST 后服务器未再发送响应数据".to_string(),
         BLOCK_REASON_ORIENTATION_UNKNOWN => format!(
             "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断{}",
             mode_name
@@ -1317,8 +1304,6 @@ fn analyze_tcp_session(
     let (client_ip, client_port, server_ip, server_port, orientation_known) =
         determine_orientation(&refs);
     let flow_key = FlowKey::new(client_ip, server_ip, client_port, server_port, 6);
-    let web_flow = matches!(server_port, 80 | 443 | 8000 | 8080);
-
     let mut client_packets = 0u64;
     let mut server_packets = 0u64;
     let mut client_bytes = 0u64;
@@ -1826,7 +1811,7 @@ fn analyze_tcp_session(
 
     let blocking = config
         .verify_mode
-        .map(|mode| verify_blocking(&refs, client_ip, client_port, mode, &capture, web_flow));
+        .map(|mode| verify_blocking(&refs, client_ip, client_port, mode, &capture));
 
     SessionView {
         session_id,
@@ -1873,21 +1858,33 @@ fn compute_quality_score(
     score.clamp(0.0, 100.0)
 }
 
-/// 按 NPatch 的阻断模式判定单个会话是否被成功阻断。
+#[derive(Clone, Copy)]
+struct BlockingHit<'a> {
+    packet: &'a PacketInfo,
+    to_client: bool,
+    confidence: HijackConfidence,
+}
+
+/// 按 NPatch 的「阻断方向 + 阻断阶段」判定单个会话是否被成功阻断。
 ///
 /// 返回的状态区分：
-/// - `blocked`：命中该模式的注入报文特征（窗口 888 的 RST / PSH|ACK hijack）；
+/// - `blocked`：命中该方向/阶段的注入报文特征（窗口 888 的 RST / PSH|ACK hijack）；
 /// - `not_blocked`：抓包信息足以覆盖触发阶段，但没看到符合特征的阻断报文；
 /// - `unknown`：抓包从中间开始 / 单边镜像 / 缺关键握手报文，无法可靠判定；
-/// - `not_applicable`：会话本身不满足该模式的触发条件（如 SYN 模式没有 SYN）。
+/// - `not_applicable`：会话本身不满足该模式的触发条件（如 SYN 阶段没有 SYN）。
 fn verify_blocking(
     packets: &[&PacketInfo],
     client_ip: IpAddr,
     client_port: u16,
     mode: BlockingMode,
     capture: &CaptureAnalysis,
-    web_flow: bool,
 ) -> SessionBlocking {
+    if mode.is_leak() {
+        return verify_leak(packets, client_ip, client_port, capture);
+    }
+    let direction = mode.direction().unwrap_or(BlockingDirection::Reflect);
+    let stage = mode.stage().unwrap_or(BlockingStage::Syn);
+
     let mut seen_syn = false;
     let mut seen_syn_ack = false;
     let mut seen_client_ack = false;
@@ -1895,116 +1892,59 @@ fn verify_blocking(
     let mut server_isn: Option<u32> = None;
     let mut client_data_seen = false;
     let mut server_data_seen = false;
-    let mut matched: Option<(&PacketInfo, bool, String, HijackConfidence)> = None;
+    let mut matched_client: Option<BlockingHit<'_>> = None;
+    let mut matched_server: Option<BlockingHit<'_>> = None;
+    let mut matched_any: Option<BlockingHit<'_>> = None;
 
     for &packet in packets {
         let flags = TcpFlags::from_byte(tcp_flags(packet));
         let to_client = packet.dst_ip == client_ip && packet.dst_port == client_port;
         let from_client = packet.src_ip == client_ip && packet.src_port == client_port;
+        // 会话只有两个端点；不是发往客户端就是发往服务器。
+        let to_server = !to_client;
         let win888 = is_npatch_window(packet.tcp_window);
         let is_rst = flags.rst;
         let is_hijack =
             flags.psh && flags.ack && !flags.syn && !flags.rst && packet.payload_len > 0;
         let handshake_flags = seen_syn && seen_syn_ack && seen_client_ack;
 
-        let hit = if !capture.orientation_known {
-            // 方向未知时，from_client/to_client 不可信，不能据此判断注入报文朝向。
-            None
-        } else {
-            match mode {
-                BlockingMode::Syn => {
-                    if is_rst && win888 && seen_syn && !handshake_flags {
-                        Some((
-                            packet,
-                            to_client,
-                            "SYN 阻断成功：三次握手完成前收到 RST(窗口888)".to_string(),
-                            HijackConfidence::Low,
-                        ))
-                    } else {
-                        None
-                    }
+        // 方向未知时，from_client/to_client 不可信，不能据此判断注入报文朝向。
+        if capture.orientation_known && (to_client || to_server) {
+            let stage_hit = match stage {
+                BlockingStage::Syn => is_rst && win888 && seen_syn && !handshake_flags,
+                BlockingStage::Ack => {
+                    // 发往服务器方向的阻断不负责阻止服务器响应，可在服务器数据之后出现；
+                    // 发往客户端方向必须在服务器返回有效数据前，才说明信息未泄露。
+                    is_rst && win888 && handshake_flags && (to_server || !server_data_seen)
                 }
-                BlockingMode::Ack => {
-                    if is_rst && win888 && handshake_flags && !server_data_seen {
-                        Some((
-                            packet,
-                            to_client,
-                            "ACK 阻断成功：三次握手完成后、服务器返回有效数据前收到 RST(窗口888)"
-                                .to_string(),
-                            HijackConfidence::Low,
-                        ))
-                    } else {
-                        None
-                    }
+                BlockingStage::Hijack => {
+                    is_hijack && win888 && handshake_flags && client_data_seen && !server_data_seen
                 }
-                BlockingMode::Hijack => {
-                    if is_hijack
-                        && win888
-                        && to_client
-                        && handshake_flags
-                        && client_data_seen
-                        && !server_data_seen
-                    {
-                        let confidence = HijackConfidence::from_signatures(
-                            packet.ip_ttl == Some(NPATCH_HIJACK_TTL),
-                            is_npatch_hijack_ip_id(packet.ip_id),
-                        );
-                        Some((
-                            packet,
-                            true,
-                            format!(
-                                "Hijack 成功：向客户端注入 PSH/ACK(窗口888) 伪造响应（可信度{}）",
-                                confidence.name_cn()
-                            ),
-                            confidence,
-                        ))
-                    } else {
-                        None
-                    }
+            };
+            if stage_hit {
+                let confidence = if stage == BlockingStage::Hijack {
+                    HijackConfidence::from_signatures(
+                        packet.ip_ttl == Some(NPATCH_HIJACK_TTL),
+                        is_npatch_hijack_ip_id(packet.ip_id),
+                    )
+                } else {
+                    HijackConfidence::Low
+                };
+                let hit = BlockingHit {
+                    packet,
+                    to_client,
+                    confidence,
+                };
+                if matched_any.is_none() {
+                    matched_any = Some(hit);
                 }
-                BlockingMode::WebScan => {
-                    if web_flow
-                        && to_client
-                        && client_data_seen
-                        && !server_data_seen
-                        && win888
-                        && (is_rst || is_hijack)
-                    {
-                        let kind = if is_rst {
-                            "RST(窗口888)"
-                        } else {
-                            "PSH/ACK(窗口888)"
-                        };
-                        Some((
-                            packet,
-                            true,
-                            format!("Web 扫描防护成功：客户端请求后向客户端注入 {}", kind),
-                            HijackConfidence::Low,
-                        ))
-                    } else {
-                        None
-                    }
+                if to_client && matched_client.is_none() {
+                    matched_client = Some(hit);
                 }
-                BlockingMode::OneWay => {
-                    if win888 && !server_data_seen && (is_rst || is_hijack) {
-                        let kind = if is_rst { "RST" } else { "hijack(PSH/ACK)" };
-                        Some((
-                            packet,
-                            to_client,
-                            format!(
-                                "单向阻断成功：服务器返回有效数据前，NPatch 已注入 {}(窗口888)",
-                                kind
-                            ),
-                            HijackConfidence::Low,
-                        ))
-                    } else {
-                        None
-                    }
+                if to_server && matched_server.is_none() {
+                    matched_server = Some(hit);
                 }
             }
-        };
-        if matched.is_none() {
-            matched = hit;
         }
 
         // 更新握手/数据观察状态（放在判定之后，保持与设备触发时序一致）
@@ -2038,12 +1978,23 @@ fn verify_blocking(
         }
     }
 
-    let capability = match mode {
-        BlockingMode::Syn => seen_syn,
-        BlockingMode::Ack => seen_syn && seen_syn_ack && seen_client_ack,
-        BlockingMode::Hijack => seen_syn && seen_syn_ack && seen_client_ack && client_data_seen,
-        BlockingMode::WebScan => web_flow && client_data_seen,
-        BlockingMode::OneWay => seen_syn,
+    let both_hit = matched_client.is_some() && matched_server.is_some();
+    let chosen = match direction {
+        BlockingDirection::Client => matched_client,
+        BlockingDirection::Server => matched_server,
+        BlockingDirection::Both => {
+            if both_hit {
+                matched_client
+            } else {
+                None
+            }
+        }
+        BlockingDirection::Reflect => matched_any,
+    };
+    let capability = match stage {
+        BlockingStage::Syn => seen_syn,
+        BlockingStage::Ack => seen_syn && seen_syn_ack && seen_client_ack,
+        BlockingStage::Hijack => seen_syn && seen_syn_ack && seen_client_ack && client_data_seen,
     };
 
     let mode_name = mode.name_cn().to_string();
@@ -2066,22 +2017,12 @@ fn verify_blocking(
         matched_payload_len: None,
     };
 
-    if let Some((packet, to_client, reason, confidence)) = matched {
+    if let Some(hit) = chosen {
         result.status = BlockingStatus::Blocked.as_str().to_string();
         result.status_text = BlockingStatus::Blocked.name_cn().to_string();
-        result.reason = reason;
-        result.confidence = Some(confidence.name_cn().to_string());
-        result.matched_flags = packet.tcp_flags;
-        result.matched_flags_text = packet
-            .tcp_flags
-            .map(crate::types::packet::describe_tcp_flags);
-        result.matched_window = packet.tcp_window;
-        result.matched_ttl = packet.ip_ttl;
-        result.matched_ip_id = packet.ip_id;
-        result.matched_to_client = Some(to_client);
-        result.matched_timestamp = Some(packet.timestamp);
-        result.matched_timestamp_text = Some(format_timestamp(Some(packet.timestamp)));
-        result.matched_payload_len = Some(packet.payload_len);
+        result.reason = blocking_hit_reason(mode, hit, direction, matched_client, matched_server);
+        result.confidence = Some(hit.confidence.name_cn().to_string());
+        set_blocking_match(&mut result, hit.packet, hit.to_client);
         return result;
     }
 
@@ -2109,7 +2050,22 @@ fn verify_blocking(
     } else if capability {
         result.status = BlockingStatus::NotBlocked.as_str().to_string();
         result.status_text = BlockingStatus::NotBlocked.name_cn().to_string();
-        result.reason = "未检测到阻断报文".to_string();
+        if direction == BlockingDirection::Both {
+            let only = if matched_client.is_some() {
+                "仅客户端方向"
+            } else if matched_server.is_some() {
+                "仅服务器方向"
+            } else {
+                "未检测到任一方向"
+            };
+            result.reason = format!(
+                "{}未完成：{}出现注入报文，需要客户端和服务器两个方向都命中",
+                mode.name_cn(),
+                only
+            );
+        } else {
+            result.reason = format!("未检测到{}阻断报文", mode.name_cn());
+        }
     } else if watch_mode_needs_capture(mode) {
         result.status = BlockingStatus::Unknown.as_str().to_string();
         result.status_text = BlockingStatus::Unknown.name_cn().to_string();
@@ -2130,11 +2086,155 @@ fn verify_blocking(
     result
 }
 
+fn blocking_hit_reason(
+    mode: BlockingMode,
+    hit: BlockingHit<'_>,
+    direction: BlockingDirection,
+    _client_hit: Option<BlockingHit<'_>>,
+    _server_hit: Option<BlockingHit<'_>>,
+) -> String {
+    let kind = match mode.stage() {
+        Some(BlockingStage::Hijack) => "PSH/ACK(窗口888) 伪造响应",
+        _ => "RST(窗口888)",
+    };
+    let hit_direction = if hit.to_client {
+        "客户端"
+    } else {
+        "服务器"
+    };
+    match direction {
+        BlockingDirection::Both => {
+            format!(
+                "{} 成功：客户端、服务器两个方向均命中 {}",
+                mode.name_cn(),
+                kind
+            )
+        }
+        BlockingDirection::Reflect => {
+            format!(
+                "{} 成功：{}方向命中 {}",
+                mode.name_cn(),
+                hit_direction,
+                kind
+            )
+        }
+        BlockingDirection::Client | BlockingDirection::Server => {
+            format!(
+                "{} 成功：仅{}方向命中 {}",
+                mode.name_cn(),
+                hit_direction,
+                kind
+            )
+        }
+    }
+}
+
+fn set_blocking_match(result: &mut SessionBlocking, packet: &PacketInfo, to_client: bool) {
+    result.matched_flags = packet.tcp_flags;
+    result.matched_flags_text = packet
+        .tcp_flags
+        .map(crate::types::packet::describe_tcp_flags);
+    result.matched_window = packet.tcp_window;
+    result.matched_ttl = packet.ip_ttl;
+    result.matched_ip_id = packet.ip_id;
+    result.matched_to_client = Some(to_client);
+    result.matched_timestamp = Some(packet.timestamp);
+    result.matched_timestamp_text = Some(format_timestamp(Some(packet.timestamp)));
+    result.matched_payload_len = Some(packet.payload_len);
+}
+
+/// 仅检测信息泄露：客户端收到 NPatch RST(窗口888) 后，服务器是否仍发送响应数据。
+fn verify_leak(
+    packets: &[&PacketInfo],
+    client_ip: IpAddr,
+    client_port: u16,
+    capture: &CaptureAnalysis,
+) -> SessionBlocking {
+    let mut reset_hit: Option<&PacketInfo> = None;
+    let mut leak_hit: Option<&PacketInfo> = None;
+    for &packet in packets {
+        let flags = TcpFlags::from_byte(tcp_flags(packet));
+        let to_client = packet.dst_ip == client_ip && packet.dst_port == client_port;
+        let win888 = is_npatch_window(packet.tcp_window);
+        if !capture.orientation_known || !to_client {
+            continue;
+        }
+        if flags.rst && win888 && reset_hit.is_none() {
+            reset_hit = Some(packet);
+        } else if reset_hit.is_some()
+            && !flags.rst
+            && !win888
+            && packet.payload_len > 0
+            && leak_hit.is_none()
+        {
+            leak_hit = Some(packet);
+        }
+    }
+
+    let mode = BlockingMode::Leak;
+    let mut result = SessionBlocking {
+        mode: mode.slug().to_string(),
+        mode_name: mode.name_cn().to_string(),
+        status: String::new(),
+        status_text: String::new(),
+        applicable: reset_hit.is_some(),
+        reason: String::new(),
+        confidence: None,
+        matched_flags: None,
+        matched_flags_text: None,
+        matched_window: None,
+        matched_ttl: None,
+        matched_ip_id: None,
+        matched_to_client: None,
+        matched_timestamp: None,
+        matched_timestamp_text: None,
+        matched_payload_len: None,
+    };
+
+    if capture.mirror_incomplete {
+        result.status = BlockingStatus::Unknown.as_str().to_string();
+        result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+        result.reason = format!(
+            "抓包不完整，无法判断信息泄露：{}",
+            capture
+                .mirror_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "存在丢包证据".to_string())
+        );
+    } else if !capture.orientation_known {
+        result.status = BlockingStatus::Unknown.as_str().to_string();
+        result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+        result.reason =
+            "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断信息泄露".to_string();
+    } else if reset_hit.is_none() {
+        result.status = BlockingStatus::NotApplicable.as_str().to_string();
+        result.status_text = BlockingStatus::NotApplicable.name_cn().to_string();
+        result.reason = "未发现向客户端注入的 RST(窗口888)，无法判断是否泄露".to_string();
+    } else if let Some(leak) = leak_hit {
+        // 沿用 blocked/not_blocked 的机器可读状态：not_blocked 表示检测到信息泄露。
+        result.status = BlockingStatus::NotBlocked.as_str().to_string();
+        result.status_text = "信息泄露".to_string();
+        result.reason = format!(
+            "信息泄露：客户端收到 RST(窗口888) 后，服务器仍发送了 {} 字节响应数据",
+            leak.payload_len
+        );
+        set_blocking_match(&mut result, leak, true);
+    } else {
+        result.status = BlockingStatus::Blocked.as_str().to_string();
+        result.status_text = "未泄露".to_string();
+        result.reason = "未泄露：客户端收到 RST(窗口888) 后，服务器未再发送响应数据".to_string();
+        set_blocking_match(&mut result, reset_hit.expect("已确认存在 RST"), true);
+    }
+    result
+}
+
 fn watch_mode_needs_capture(mode: BlockingMode) -> bool {
-    matches!(
-        mode,
-        BlockingMode::Ack | BlockingMode::Hijack | BlockingMode::WebScan
-    )
+    mode.is_leak()
+        || matches!(
+            mode.stage(),
+            Some(BlockingStage::Ack) | Some(BlockingStage::Hijack)
+        )
 }
 
 /// 把一个非 TCP 会话（UDP / ICMP / 其他）转换成视图
@@ -2895,13 +2995,17 @@ mod tests {
             1_000, SERVER, CLIENT, 5000, 30000, 500, 101, PSHACK, 100, 64240,
         )];
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Ack);
+        config.verify_mode = Some(BlockingMode::ClientAck);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         assert!(!sessions[0].capture.orientation_known);
         let blocking = sessions[0].blocking.as_ref().expect("应有阻断结果");
         assert_eq!(blocking.status, "unknown");
-        assert!(blocking.reason.contains("无法判定"));
+        assert!(
+            blocking.reason.contains("无法判断"),
+            "实际原因: {}",
+            blocking.reason
+        );
     }
 
     #[test]
@@ -2975,12 +3079,12 @@ mod tests {
             1_300, SERVER, CLIENT, 80, 40000, 501, 101, RSTF, 0, 888,
         ));
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Ack);
+        config.verify_mode = Some(BlockingMode::ClientAck);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         let blocking = sessions[0].blocking.as_ref().expect("应有阻断结果");
         assert_eq!(blocking.status, "blocked");
-        assert!(blocking.reason.contains("ACK 阻断"));
+        assert!(blocking.reason.contains("ACK"));
         assert_eq!(blocking.matched_window, Some(888));
         assert_eq!(blocking.matched_to_client, Some(true));
     }
@@ -2993,7 +3097,7 @@ mod tests {
             packet(1_100, SERVER, CLIENT, 80, 40000, 0, 101, RSTF, 0, 888),
         ];
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Syn);
+        config.verify_mode = Some(BlockingMode::ClientSyn);
         let (records, _) = build_sessions(&syn_rst, &config, &ScannerIndex::default());
         let sessions = views(records);
         assert_eq!(sessions[0].blocking.as_ref().unwrap().status, "blocked");
@@ -3018,7 +3122,7 @@ mod tests {
             packet(1_200, SERVER, CLIENT, 80, 40000, 501, 101, RSTF, 0, 888),
         ];
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Syn);
+        config.verify_mode = Some(BlockingMode::ClientSyn);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         let blocking = sessions[0].blocking.as_ref().expect("应有阻断结果");
@@ -3036,7 +3140,7 @@ mod tests {
             1_300, SERVER, CLIENT, 80, 40000, 501, 121, PSHACK, 64, 888,
         ));
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Hijack);
+        config.verify_mode = Some(BlockingMode::ClientHijack);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         let blocking = sessions[0].blocking.as_ref().unwrap();
@@ -3044,7 +3148,7 @@ mod tests {
         assert!(blocking.reason.contains("Hijack"));
 
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::WebScan);
+        config.verify_mode = Some(BlockingMode::ClientHijack);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         assert_eq!(sessions[0].blocking.as_ref().unwrap().status, "blocked");
@@ -3061,7 +3165,7 @@ mod tests {
             1_400, SERVER, CLIENT, 80, 40000, 501, 301, ACKF, 0, 64240,
         ));
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Ack);
+        config.verify_mode = Some(BlockingMode::ClientAck);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         assert!(sessions[0].capture.mirror_incomplete);
@@ -3076,7 +3180,7 @@ mod tests {
             1_000, SERVER, CLIENT, 80, 40000, 500, 101, PSHACK, 100, 64240,
         )];
         let mut config = options();
-        config.verify_mode = Some(BlockingMode::Ack);
+        config.verify_mode = Some(BlockingMode::ClientAck);
         let (records, _) = build_sessions(&packets, &config, &ScannerIndex::default());
         let sessions = views(records);
         let blocking = sessions[0].blocking.as_ref().unwrap();
