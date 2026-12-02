@@ -15,6 +15,35 @@ use serde_json::{Map, Value};
 /// 单条搜索结果中值预览的最大字符数
 const PREVIEW_CHARS: usize = 160;
 
+/// 搜索时最多访问的 JSON 节点数。
+///
+/// `/api/json/search` 关闭了请求体上限，一个超大数组可能包含上百万节点；若不做
+/// 限制，仅「遍历找匹配」这一步就会放大 CPU 与路径字符串分配。超过上限直接返回
+/// 错误让用户缩小范围 / 用更精确的 path，而不是让请求长时间占用资源。
+pub const MAX_SEARCH_VISITS: usize = 1_000_000;
+
+/// 搜索遍历预算：统计访问节点数，超限返回错误。
+struct SearchBudget {
+    visits: usize,
+}
+
+impl SearchBudget {
+    fn new() -> Self {
+        Self { visits: 0 }
+    }
+
+    fn visit(&mut self) -> Result<(), String> {
+        self.visits += 1;
+        if self.visits > MAX_SEARCH_VISITS {
+            Err(format!(
+                "搜索访问的 JSON 节点超过 {MAX_SEARCH_VISITS} 个，已中止；请缩小输入范围或使用更精确的 path"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 // =============================  DTO  =============================
 
 fn default_pretty() -> String {
@@ -103,6 +132,7 @@ pub struct JsonMatch {
 pub struct JsonSearchResponse {
     pub mode: String,
     pub query: String,
+    /// 匹配总数；结果被截断时最多为 `limit + 1`（遍历收集到上限即停止，避免全量分配）
     pub total: usize,
     pub returned: usize,
     pub truncated: bool,
@@ -119,7 +149,12 @@ fn parse(input: &str) -> Result<Value, String> {
         let raw = e.to_string();
         // serde_json 的消息尾部带英文 " at line X column Y"，剥离后换成中文定位
         let msg = raw.split(" at line ").next().unwrap_or(&raw);
-        format!("JSON 解析失败（第 {} 行，第 {} 列）：{}", e.line(), e.column(), msg)
+        format!(
+            "JSON 解析失败（第 {} 行，第 {} 列）：{}",
+            e.line(),
+            e.column(),
+            msg
+        )
     })
 }
 
@@ -378,9 +413,7 @@ fn parse_path(query: &str) -> Result<Vec<Sel>, String> {
                 } else if let Ok(n) = t.parse::<i64>() {
                     sels.push(Sel::Index(n));
                 } else {
-                    return Err(format!(
-                        "无效的下标「{t}」：应为整数、`*` 或带引号的字段名"
-                    ));
+                    return Err(format!("无效的下标「{t}」：应为整数、`*` 或带引号的字段名"));
                 }
             }
             // 允许省略开头的 `$.`，例如 `store.book[0]`
@@ -397,60 +430,118 @@ fn parse_path(query: &str) -> Result<Vec<Sel>, String> {
     Ok(sels)
 }
 
-/// 递归下降：收集所有键名为 `key` 的成员
-fn collect_descend<'a>(path: &str, v: &'a Value, key: &str, out: &mut Vec<(String, &'a Value)>) {
+/// 递归下降：收集键名为 `key` 的成员（最多收集到 `limit + 1` 条）。
+///
+/// 返回 `Ok(true)` 表示已超过 `limit` 条、遍历可以停止；预算超限返回 `Err`。
+fn collect_descend<'a>(
+    path: &str,
+    v: &'a Value,
+    key: &str,
+    out: &mut Vec<(String, &'a Value)>,
+    budget: &mut SearchBudget,
+    limit: usize,
+) -> Result<bool, String> {
     match v {
         Value::Object(m) => {
             for (k, child) in m {
+                if out.len() > limit {
+                    return Ok(true);
+                }
+                budget.visit()?;
                 let cp = append_key(path, k);
                 if k == key {
                     out.push((cp.clone(), child));
                 }
-                collect_descend(&cp, child, key, out);
+                if collect_descend(&cp, child, key, out, budget, limit)? {
+                    return Ok(true);
+                }
             }
         }
         Value::Array(a) => {
             for (i, child) in a.iter().enumerate() {
-                collect_descend(&append_index(path, i), child, key, out);
+                if out.len() > limit {
+                    return Ok(true);
+                }
+                budget.visit()?;
+                if collect_descend(&append_index(path, i), child, key, out, budget, limit)? {
+                    return Ok(true);
+                }
             }
         }
         _ => {}
     }
+    Ok(false)
 }
 
-/// 递归下降：收集所有后代节点
-fn collect_descend_any<'a>(path: &str, v: &'a Value, out: &mut Vec<(String, &'a Value)>) {
+/// 递归下降：收集所有后代节点（最多收集到 `limit + 1` 条）。
+fn collect_descend_any<'a>(
+    path: &str,
+    v: &'a Value,
+    out: &mut Vec<(String, &'a Value)>,
+    budget: &mut SearchBudget,
+    limit: usize,
+) -> Result<bool, String> {
     match v {
         Value::Object(m) => {
             for (k, child) in m {
+                if out.len() > limit {
+                    return Ok(true);
+                }
+                budget.visit()?;
                 let cp = append_key(path, k);
                 out.push((cp.clone(), child));
-                collect_descend_any(&cp, child, out);
+                if collect_descend_any(&cp, child, out, budget, limit)? {
+                    return Ok(true);
+                }
             }
         }
         Value::Array(a) => {
             for (i, child) in a.iter().enumerate() {
+                if out.len() > limit {
+                    return Ok(true);
+                }
+                budget.visit()?;
                 let cp = append_index(path, i);
                 out.push((cp.clone(), child));
-                collect_descend_any(&cp, child, out);
+                if collect_descend_any(&cp, child, out, budget, limit)? {
+                    return Ok(true);
+                }
             }
         }
         _ => {}
     }
+    Ok(false)
 }
 
-fn eval_path<'a>(root: &'a Value, sels: &[Sel]) -> Vec<(String, &'a Value)> {
+/// 求值 JSONPath 简版，返回 `(候选结果, 是否截断)`。
+///
+/// 每一级选择器最多保留 `limit + 1` 个候选（足以判定截断），因此 `..*` / `[*]`
+/// 作用在超大数组上时不会先物化全部节点。
+fn eval_path<'a>(
+    root: &'a Value,
+    sels: &[Sel],
+    limit: usize,
+) -> Result<(Vec<(String, &'a Value)>, bool), String> {
+    let mut budget = SearchBudget::new();
+    let mut truncated = false;
     let mut cur: Vec<(String, &Value)> = vec![("$".to_string(), root)];
+
     for sel in sels {
         let mut next: Vec<(String, &Value)> = Vec::new();
         for (path, v) in &cur {
+            if next.len() > limit {
+                truncated = true;
+                break;
+            }
             match sel {
                 Sel::Key(k) => {
+                    budget.visit()?;
                     if let Some(child) = v.as_object().and_then(|o| o.get(k)) {
                         next.push((append_key(path, k), child));
                     }
                 }
                 Sel::Index(n) => {
+                    budget.visit()?;
                     if let Some(arr) = v.as_array() {
                         let idx = if *n < 0 { arr.len() as i64 + n } else { *n };
                         if idx >= 0 && (idx as usize) < arr.len() {
@@ -462,23 +553,45 @@ fn eval_path<'a>(root: &'a Value, sels: &[Sel]) -> Vec<(String, &'a Value)> {
                 Sel::Wildcard => match v {
                     Value::Object(m) => {
                         for (k, child) in m {
+                            if next.len() > limit {
+                                truncated = true;
+                                break;
+                            }
+                            budget.visit()?;
                             next.push((append_key(path, k), child));
                         }
                     }
                     Value::Array(a) => {
                         for (i, child) in a.iter().enumerate() {
+                            if next.len() > limit {
+                                truncated = true;
+                                break;
+                            }
+                            budget.visit()?;
                             next.push((append_index(path, i), child));
                         }
                     }
                     _ => {}
                 },
-                Sel::Descend(k) => collect_descend(path, v, k, &mut next),
-                Sel::DescendAny => collect_descend_any(path, v, &mut next),
+                Sel::Descend(k) => {
+                    if collect_descend(path, v, k, &mut next, &mut budget, limit)? {
+                        truncated = true;
+                    }
+                }
+                Sel::DescendAny => {
+                    if collect_descend_any(path, v, &mut next, &mut budget, limit)? {
+                        truncated = true;
+                    }
+                }
             }
         }
         cur = next;
     }
-    cur
+
+    if cur.len() > limit {
+        truncated = true;
+    }
+    Ok((cur, truncated))
 }
 
 // =============================  键 / 值搜索  =============================
@@ -511,7 +624,20 @@ impl SearchCtx {
     }
 }
 
-fn walk(v: &Value, path: String, key: Option<&str>, ctx: &SearchCtx, out: &mut Vec<JsonMatch>) {
+/// 按「键 / 值 / 任意」遍历查找匹配（最多收集 `limit + 1` 条，超过即停止遍历）。
+///
+/// 返回 `Ok(true)` 表示已收集到足够判定截断的条数、递归可以提前结束。
+fn walk_limited(
+    v: &Value,
+    path: String,
+    key: Option<&str>,
+    ctx: &SearchCtx,
+    out: &mut Vec<JsonMatch>,
+    limit: usize,
+    budget: &mut SearchBudget,
+) -> Result<bool, String> {
+    budget.visit()?;
+
     let key_hit = ctx.check_key && key.is_some_and(|k| ctx.matches(k));
     let val_hit = ctx.check_value && scalar_string(v).is_some_and(|s| ctx.matches(&s));
 
@@ -530,21 +656,38 @@ fn walk(v: &Value, path: String, key: Option<&str>, ctx: &SearchCtx, out: &mut V
             value: preview(v),
             matched_on: matched_on.to_string(),
         });
+        // 多收集 1 条即可判断 truncated，避免把全部匹配都物化成 JsonMatch
+        if out.len() > limit {
+            return Ok(true);
+        }
     }
 
     match v {
         Value::Object(m) => {
             for (k, child) in m {
-                walk(child, append_key(&path, k), Some(k), ctx, out);
+                if walk_limited(
+                    child,
+                    append_key(&path, k),
+                    Some(k),
+                    ctx,
+                    out,
+                    limit,
+                    budget,
+                )? {
+                    return Ok(true);
+                }
             }
         }
         Value::Array(a) => {
             for (i, child) in a.iter().enumerate() {
-                walk(child, append_index(&path, i), None, ctx, out);
+                if walk_limited(child, append_index(&path, i), None, ctx, out, limit, budget)? {
+                    return Ok(true);
+                }
             }
         }
         _ => {}
     }
+    Ok(false)
 }
 
 // =============================  对外接口  =============================
@@ -586,18 +729,24 @@ pub fn search(req: &JsonSearchRequest) -> Result<JsonSearchResponse, String> {
     let limit = req.limit.clamp(1, 1000);
 
     let mut matches: Vec<JsonMatch> = Vec::new();
+    let truncated: bool;
     match req.mode.as_str() {
         "path" => {
             let sels = parse_path(&req.query)?;
-            for (path, v) in eval_path(&root, &sels) {
-                matches.push(JsonMatch {
-                    path,
-                    key: None,
-                    value_type: type_name(v).to_string(),
-                    value: preview(v),
-                    matched_on: "路径".to_string(),
-                });
-            }
+            let (found, capped) = eval_path(&root, &sels, limit)?;
+            truncated = capped || found.len() > limit;
+            matches.extend(
+                found
+                    .into_iter()
+                    .take(limit + 1)
+                    .map(|(path, v)| JsonMatch {
+                        path,
+                        key: None,
+                        value_type: type_name(v).to_string(),
+                        value: preview(v),
+                        matched_on: "路径".to_string(),
+                    }),
+            );
         }
         mode @ ("key" | "value" | "any") => {
             if req.query.is_empty() {
@@ -610,13 +759,22 @@ pub fn search(req: &JsonSearchRequest) -> Result<JsonSearchResponse, String> {
                 check_key: mode != "value",
                 check_value: mode != "key",
             };
-            walk(&root, "$".to_string(), None, &ctx, &mut matches);
+            let mut budget = SearchBudget::new();
+            walk_limited(
+                &root,
+                "$".to_string(),
+                None,
+                &ctx,
+                &mut matches,
+                limit,
+                &mut budget,
+            )?;
+            truncated = matches.len() > limit;
         }
         other => return Err(format!("未知的搜索模式：{other}")),
     }
 
     let total = matches.len();
-    let truncated = total > limit;
     matches.truncate(limit);
 
     Ok(JsonSearchResponse {
@@ -839,6 +997,62 @@ mod tests {
         assert_eq!(r.total, 3);
         assert_eq!(r.returned, 2);
         assert!(r.truncated);
+    }
+
+    #[test]
+    fn search_stops_collecting_at_limit() {
+        // 5000 个匹配、limit=3：遍历收集到 limit+1 条即停止，不再物化全部匹配
+        let input = format!(
+            "[{}]",
+            (0..5000).map(|_| "\"v\"").collect::<Vec<_>>().join(",")
+        );
+        let req = JsonSearchRequest {
+            input,
+            query: "v".to_string(),
+            mode: "value".to_string(),
+            case_sensitive: true,
+            exact: true,
+            limit: 3,
+        };
+        let r = search(&req).unwrap();
+        assert_eq!(r.returned, 3);
+        assert!(r.truncated);
+        // total 是「至少 limit+1」的下限，证明没有继续收集剩余 4996 条
+        assert_eq!(r.total, 4);
+    }
+
+    #[test]
+    fn path_wildcard_does_not_materialise_every_node() {
+        let input = format!("{{\"a\":[{}]}}", vec!["1"; 5000].join(","));
+        let req = JsonSearchRequest {
+            input,
+            query: "$.a[*]".to_string(),
+            mode: "path".to_string(),
+            case_sensitive: false,
+            exact: false,
+            limit: 3,
+        };
+        let r = search(&req).unwrap();
+        assert_eq!(r.returned, 3);
+        assert!(r.truncated);
+        assert_eq!(r.total, 4);
+    }
+
+    #[test]
+    fn node_visit_cap_returns_clear_error() {
+        // 超过 MAX_SEARCH_VISITS 个节点且没有任何匹配 → 返回明确错误，避免无界遍历
+        let n = MAX_SEARCH_VISITS + 100;
+        let input = format!("[{}]", vec!["0"; n].join(","));
+        let req = JsonSearchRequest {
+            input,
+            query: "not-here".to_string(),
+            mode: "value".to_string(),
+            case_sensitive: false,
+            exact: false,
+            limit: 200,
+        };
+        let err = search(&req).unwrap_err();
+        assert!(err.contains("节点超过"), "{err}");
     }
 
     #[test]

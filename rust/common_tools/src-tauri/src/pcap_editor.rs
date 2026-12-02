@@ -108,7 +108,10 @@ fn parse_mac_opt(s: &str, label: &str) -> Result<Option<[u8; 6]>, String> {
     }
     let parts: Vec<&str> = s.trim().split(|c| c == ':' || c == '-').collect();
     if parts.len() != 6 {
-        return Err(format!("{label}「{}」需为 6 组十六进制（如 aa:bb:cc:dd:ee:ff）", s.trim()));
+        return Err(format!(
+            "{label}「{}」需为 6 组十六进制（如 aa:bb:cc:dd:ee:ff）",
+            s.trim()
+        ));
     }
     let mut mac = [0u8; 6];
     for (i, p) in parts.iter().enumerate() {
@@ -135,7 +138,10 @@ struct Rewrite {
 
 impl Rewrite {
     fn is_empty(&self) -> bool {
-        self.src_ip.is_none() && self.dst_ip.is_none() && self.src_mac.is_none() && self.dst_mac.is_none()
+        self.src_ip.is_none()
+            && self.dst_ip.is_none()
+            && self.src_mac.is_none()
+            && self.dst_mac.is_none()
     }
 }
 
@@ -149,16 +155,28 @@ fn describe_filter(f: &Filter) -> String {
     };
     format!(
         "{} : {}  →  {} : {}  ({})",
-        ip(&f.src_ip), pt(&f.src_port), ip(&f.dst_ip), pt(&f.dst_port), pr
+        ip(&f.src_ip),
+        pt(&f.src_port),
+        ip(&f.dst_ip),
+        pt(&f.dst_port),
+        pr
     )
 }
 
 fn describe_rewrite(r: &Rewrite) -> String {
     let mut parts = Vec::new();
-    if let Some(ip) = r.src_ip { parts.push(format!("新源 IP={ip}")); }
-    if let Some(ip) = r.dst_ip { parts.push(format!("新目的 IP={ip}")); }
-    if let Some(m) = r.src_mac { parts.push(format!("新源 MAC={}", fmt_mac(&m))); }
-    if let Some(m) = r.dst_mac { parts.push(format!("新目的 MAC={}", fmt_mac(&m))); }
+    if let Some(ip) = r.src_ip {
+        parts.push(format!("新源 IP={ip}"));
+    }
+    if let Some(ip) = r.dst_ip {
+        parts.push(format!("新目的 IP={ip}"));
+    }
+    if let Some(m) = r.src_mac {
+        parts.push(format!("新源 MAC={}", fmt_mac(&m)));
+    }
+    if let Some(m) = r.dst_mac {
+        parts.push(format!("新目的 MAC={}", fmt_mac(&m)));
+    }
     if parts.is_empty() {
         "（未指定改写目标）".to_string()
     } else {
@@ -298,6 +316,29 @@ fn port_ok(f: Option<u16>, a: u16) -> bool {
     f.is_none_or(|v| v == a)
 }
 
+/// 当过滤条件对正反方向都匹配（典型是全 any）时，用端口启发式猜测方向：
+/// 知名端口一侧通常是服务端，临时端口一侧通常是客户端。
+fn guessed_direction(d: &Dissected) -> Dir {
+    let src_well_known = d.src_port <= 1024;
+    let dst_well_known = d.dst_port <= 1024;
+    if src_well_known && !dst_well_known {
+        return Dir::Stoc;
+    }
+    if dst_well_known && !src_well_known {
+        return Dir::Ctos;
+    }
+    let src_ephemeral = d.src_port >= 32768;
+    let dst_ephemeral = d.dst_port >= 32768;
+    if src_ephemeral && !dst_ephemeral {
+        return Dir::Ctos;
+    }
+    if dst_ephemeral && !src_ephemeral {
+        return Dir::Stoc;
+    }
+    // 无可靠信号时保持旧行为：按客户端→服务器处理。
+    Dir::Ctos
+}
+
 /// 判定报文相对过滤器的方向：优先正向（ctos），否则尝试反向（stoc）
 fn direction(f: &Filter, d: &Dissected) -> Option<Dir> {
     if f.proto.is_some_and(|p| p != d.proto) {
@@ -307,17 +348,16 @@ fn direction(f: &Filter, d: &Dissected) -> Option<Dir> {
         && ip_ok(f.dst_ip, d.dst_ip)
         && port_ok(f.src_port, d.src_port)
         && port_ok(f.dst_port, d.dst_port);
-    if fwd {
-        return Some(Dir::Ctos);
-    }
     let rev = ip_ok(f.src_ip, d.dst_ip)
         && ip_ok(f.dst_ip, d.src_ip)
         && port_ok(f.src_port, d.dst_port)
         && port_ok(f.dst_port, d.src_port);
-    if rev {
-        return Some(Dir::Stoc);
+    match (fwd, rev) {
+        (true, true) => Some(guessed_direction(d)),
+        (true, false) => Some(Dir::Ctos),
+        (false, true) => Some(Dir::Stoc),
+        (false, false) => None,
     }
-    None
 }
 
 // =============================  改写与校验和  =============================
@@ -327,7 +367,12 @@ fn direction(f: &Filter, d: &Dissected) -> Option<Dir> {
 fn resolve(
     r: &Rewrite,
     dir: Dir,
-) -> (Option<IpAddr>, Option<IpAddr>, Option<[u8; 6]>, Option<[u8; 6]>) {
+) -> (
+    Option<IpAddr>,
+    Option<IpAddr>,
+    Option<[u8; 6]>,
+    Option<[u8; 6]>,
+) {
     match dir {
         Dir::Ctos => (r.src_ip, r.dst_ip, r.src_mac, r.dst_mac),
         Dir::Stoc => (r.dst_ip, r.src_ip, r.dst_mac, r.src_mac),
@@ -386,7 +431,10 @@ fn apply(
         recompute_checksums(buf, d);
     }
 
-    ApplyOutcome { changed, version_mismatch }
+    ApplyOutcome {
+        changed,
+        version_mismatch,
+    }
 }
 
 /// 写入源(is_src=true)或目的 IP。返回 Some(true)=已改动、Some(false)=值相同、None=版本不符。
@@ -488,7 +536,10 @@ fn recompute_checksums(buf: &mut [u8], d: &Dissected) {
 // =============================  展示辅助  =============================
 
 fn fmt_mac(mac: &[u8]) -> String {
-    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn read_ip(buf: &[u8], d: &Dissected, is_src: bool) -> IpAddr {
@@ -518,7 +569,11 @@ fn endpoints(buf: &[u8], d: &Dissected) -> String {
     let dst_ip = read_ip(buf, d, false);
     let sp = u16::from_be_bytes([buf[d.l4], buf[d.l4 + 1]]);
     let dp = u16::from_be_bytes([buf[d.l4 + 2], buf[d.l4 + 3]]);
-    format!("{}  →  {}", fmt_endpoint(src_mac, src_ip, sp), fmt_endpoint(dst_mac, dst_ip, dp))
+    format!(
+        "{}  →  {}",
+        fmt_endpoint(src_mac, src_ip, sp),
+        fmt_endpoint(dst_mac, dst_ip, dp)
+    )
 }
 
 // =============================  核心处理  =============================
@@ -529,7 +584,11 @@ fn looks_like_pcapng(bytes: &[u8]) -> bool {
 }
 
 /// 处理 pcap：匹配 + 改写。`produce=true` 时返回改写后的 pcap 字节。
-pub fn process(pcap: &[u8], req: &EditRequest, produce: bool) -> Result<(EditReport, Option<Vec<u8>>), String> {
+pub fn process(
+    pcap: &[u8],
+    req: &EditRequest,
+    produce: bool,
+) -> Result<(EditReport, Option<Vec<u8>>), String> {
     let filter = Filter {
         src_ip: parse_ip_opt(&req.f_src_ip, "源 IP")?,
         dst_ip: parse_ip_opt(&req.f_dst_ip, "目的 IP")?,
@@ -554,7 +613,10 @@ pub fn process(pcap: &[u8], req: &EditRequest, produce: bool) -> Result<(EditRep
     let mut reader = PcapReader::new(pcap).map_err(|e| format!("无法解析 pcap：{e}"))?;
     let header = reader.header();
     if header.datalink != DataLink::ETHERNET {
-        return Err(format!("仅支持以太网（Ethernet）链路层，当前为 {:?}", header.datalink));
+        return Err(format!(
+            "仅支持以太网（Ethernet）链路层，当前为 {:?}",
+            header.datalink
+        ));
     }
 
     let mut report = EditReport {
@@ -576,7 +638,10 @@ pub fn process(pcap: &[u8], req: &EditRequest, produce: bool) -> Result<(EditRep
     // 输出缓冲（produce 时）保留原始文件头
     let mut out: Vec<u8> = Vec::new();
     let mut writer = if produce {
-        Some(PcapWriter::with_header(&mut out, header).map_err(|e| format!("创建输出 pcap 失败：{e}"))?)
+        Some(
+            PcapWriter::with_header(&mut out, header)
+                .map_err(|e| format!("创建输出 pcap 失败：{e}"))?,
+        )
     } else {
         None
     };
@@ -628,16 +693,21 @@ pub fn process(pcap: &[u8], req: &EditRequest, produce: bool) -> Result<(EditRep
                 orig_len,
                 data: Cow::Owned(data),
             };
-            w.write_packet(&out_pkt).map_err(|e| format!("写入数据包失败：{e}"))?;
+            w.write_packet(&out_pkt)
+                .map_err(|e| format!("写入数据包失败：{e}"))?;
         }
     }
 
     // 备注
     if rewrite.is_empty() {
-        report.notes.push("未指定任何改写目标，本次仅统计匹配情况（输出与输入一致）".to_string());
+        report
+            .notes
+            .push("未指定任何改写目标，本次仅统计匹配情况（输出与输入一致）".to_string());
     }
     if report.matched_ctos + report.matched_stoc == 0 {
-        report.notes.push("没有报文匹配该五元组，请检查过滤条件（注意方向与 any 设置）".to_string());
+        report
+            .notes
+            .push("没有报文匹配该五元组，请检查过滤条件（注意方向与 any 设置）".to_string());
     }
     if version_mismatch > 0 {
         report.notes.push(format!(
@@ -664,9 +734,17 @@ pub struct SavedEdit {
 }
 
 /// 把改写后的 pcap 字节写入目录（空 → 进程当前目录），返回文件名与绝对路径。
-pub fn save(bytes: &[u8], output_dir: Option<&str>, filename: Option<&str>) -> Result<SavedEdit, String> {
+pub fn save(
+    bytes: &[u8],
+    output_dir: Option<&str>,
+    filename: Option<&str>,
+) -> Result<SavedEdit, String> {
     let (filename, path, size) = write_pcap_to_dir(bytes, output_dir, filename, "modified")?;
-    Ok(SavedEdit { filename, path, size })
+    Ok(SavedEdit {
+        filename,
+        path,
+        size,
+    })
 }
 
 // =============================  测试  =============================
@@ -695,13 +773,26 @@ mod tests {
         pkt.extend_from_slice(&src_mac);
         pkt.extend_from_slice(&[0x08, 0x00]); // IPv4
 
-        let l4_len = if proto == 6 { 20 + payload.len() } else { 8 + payload.len() };
+        let l4_len = if proto == 6 {
+            20 + payload.len()
+        } else {
+            8 + payload.len()
+        };
         let total = 20 + l4_len;
 
         let mut ip = vec![
-            0x45, 0x00,
-            (total >> 8) as u8, (total & 0xff) as u8,
-            0x00, 0x01, 0x40, 0x00, 0x40, proto, 0x00, 0x00,
+            0x45,
+            0x00,
+            (total >> 8) as u8,
+            (total & 0xff) as u8,
+            0x00,
+            0x01,
+            0x40,
+            0x00,
+            0x40,
+            proto,
+            0x00,
+            0x00,
         ];
         ip.extend_from_slice(&src_ip);
         ip.extend_from_slice(&dst_ip);
@@ -712,19 +803,40 @@ mod tests {
         let l4_start = pkt.len();
         if proto == 6 {
             let mut tcp = vec![
-                (src_port >> 8) as u8, (src_port & 0xff) as u8,
-                (dst_port >> 8) as u8, (dst_port & 0xff) as u8,
-                0, 0, 0, 1, 0, 0, 0, 0,
-                0x50, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+                (src_port >> 8) as u8,
+                (src_port & 0xff) as u8,
+                (dst_port >> 8) as u8,
+                (dst_port & 0xff) as u8,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0x50,
+                0x02,
+                0x20,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
             ];
             tcp.extend_from_slice(payload);
             pkt.extend_from_slice(&tcp);
         } else {
             let ulen = 8 + payload.len();
             let mut udp = vec![
-                (src_port >> 8) as u8, (src_port & 0xff) as u8,
-                (dst_port >> 8) as u8, (dst_port & 0xff) as u8,
-                (ulen >> 8) as u8, (ulen & 0xff) as u8, 0x00, 0x00,
+                (src_port >> 8) as u8,
+                (src_port & 0xff) as u8,
+                (dst_port >> 8) as u8,
+                (dst_port & 0xff) as u8,
+                (ulen >> 8) as u8,
+                (ulen & 0xff) as u8,
+                0x00,
+                0x00,
             ];
             udp.extend_from_slice(payload);
             pkt.extend_from_slice(&udp);
@@ -820,7 +932,12 @@ mod tests {
     const A: [u8; 4] = [10, 0, 0, 1];
     const B: [u8; 4] = [10, 0, 0, 2];
 
-    fn req(new_src_ip: &str, new_dst_ip: &str, new_src_mac: &str, new_dst_mac: &str) -> EditRequest {
+    fn req(
+        new_src_ip: &str,
+        new_dst_ip: &str,
+        new_src_mac: &str,
+        new_dst_mac: &str,
+    ) -> EditRequest {
         EditRequest {
             f_src_ip: "10.0.0.1".into(),
             f_dst_ip: "10.0.0.2".into(),
@@ -850,7 +967,12 @@ mod tests {
         let pcap = to_pcap(&[ctos, stoc]);
 
         // 改写：客户端 A/CLI_MAC → 1.1.1.1 / aa..，服务端 B/SRV_MAC → 2.2.2.2 / bb..
-        let r = req("1.1.1.1", "2.2.2.2", "aa:aa:aa:aa:aa:aa", "bb:bb:bb:bb:bb:bb");
+        let r = req(
+            "1.1.1.1",
+            "2.2.2.2",
+            "aa:aa:aa:aa:aa:aa",
+            "bb:bb:bb:bb:bb:bb",
+        );
         let (report, out) = process(&pcap, &r, true).unwrap();
         assert_eq!(report.matched_ctos, 1);
         assert_eq!(report.matched_stoc, 1);
@@ -904,8 +1026,34 @@ mod tests {
         assert_eq!(&p[6..12], &[0xff; 6]);
         // L4 校验和与原包一致（IP 未变）
         let d = dissect(&p).unwrap();
-        assert_eq!(&p[d.l4 + 6..d.l4 + 8], &ctos[dissect(&ctos).unwrap().l4 + 6..dissect(&ctos).unwrap().l4 + 8]);
+        assert_eq!(
+            &p[d.l4 + 6..d.l4 + 8],
+            &ctos[dissect(&ctos).unwrap().l4 + 6..dissect(&ctos).unwrap().l4 + 8]
+        );
         assert!(checksums_valid(&p));
+    }
+
+    #[test]
+    fn any_filter_uses_port_heuristic_for_reverse_direction() {
+        let ctos = build_v4(SRV_MAC, CLI_MAC, 6, A, B, 40000, 80, b"x");
+        let stoc = build_v4(CLI_MAC, SRV_MAC, 6, B, A, 80, 40000, b"y");
+        let pcap = to_pcap(&[ctos, stoc]);
+        let request = EditRequest {
+            protocol: "any".into(),
+            new_src_ip: "1.1.1.1".into(),
+            new_dst_ip: "2.2.2.2".into(),
+            ..Default::default()
+        };
+        let (report, output) = process(&pcap, &request, true).unwrap();
+        assert_eq!(report.matched_ctos, 1);
+        assert_eq!(report.matched_stoc, 1);
+        let packets = all_packets(&output.unwrap());
+        // ctos：源=客户端 1.1.1.1，目的=服务端 2.2.2.2
+        assert_eq!(&packets[0][26..30], &[1, 1, 1, 1]);
+        assert_eq!(&packets[0][30..34], &[2, 2, 2, 2]);
+        // stoc：源=服务端 2.2.2.2，目的=客户端 1.1.1.1
+        assert_eq!(&packets[1][26..30], &[2, 2, 2, 2]);
+        assert_eq!(&packets[1][30..34], &[1, 1, 1, 1]);
     }
 
     #[test]
@@ -936,7 +1084,7 @@ mod tests {
         let (rep, out) = process(&pcap, &r, true).unwrap();
         assert_eq!(rep.skipped_non_tcpudp, 1);
         assert_eq!(rep.matched_ctos, 0); // tcp 包源 IP 9.9.9.9 不匹配 10.0.0.1
-        // 输出包数与输入一致
+                                         // 输出包数与输入一致
         assert_eq!(all_packets(&out.unwrap()).len(), 2);
     }
 
@@ -1000,7 +1148,9 @@ mod tests {
 
         // pcapng 魔数
         let ng = vec![0x0a, 0x0d, 0x0d, 0x0a, 0, 0, 0, 0];
-        assert!(process(&ng, &req("1.1.1.1", "", "", ""), false).unwrap_err().contains("pcapng"));
+        assert!(process(&ng, &req("1.1.1.1", "", "", ""), false)
+            .unwrap_err()
+            .contains("pcapng"));
     }
 
     #[test]

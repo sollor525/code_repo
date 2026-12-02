@@ -1,24 +1,122 @@
-use serde::{Deserialize, Serialize};
+use crate::base64_utils::{
+    self, Base64DecodeRequest, Base64DecodeResponse, Base64EncodeRequest, Base64EncodeResponse,
+};
+use crate::cron_utils::{
+    self, CronBuildRequest, CronBuildResponse, CronExplainRequest, CronExplainResponse,
+};
+use crate::doc_converter::{self, DocConvertResult};
+use crate::json_utils::{
+    self, JsonFormatRequest, JsonFormatResponse, JsonSearchRequest, JsonSearchResponse,
+};
+use crate::md5_utils::{process_md5_bytes, Md5Response};
+use crate::network_utils::NetworkUtils;
+use crate::packet_analyzer::PacketAnalyzer;
+use crate::pcap_editor::{self, EditReport, EditRequest};
+use crate::pcap_flow::{self, PcapFlowQuery};
+use crate::pcap_generator::{generate_pcap, save_pcap, PcapGenParams};
+use crate::regex_matcher::RegexMatcher;
+use crate::string_converter::{
+    process_string_conversion, StringConvertRequest, StringConvertResponse,
+};
+use axum::http::{header, HeaderName, HeaderValue};
+use axum::response::AppendHeaders;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Query},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, Request},
+    http::request::Parts,
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::post,
     Json, Router,
 };
-use axum::response::{AppendHeaders};
-use axum::http::{header, HeaderName, HeaderValue};
-use crate::network_utils::NetworkUtils;
-use crate::packet_analyzer::PacketAnalyzer;
-use crate::pcap_generator::{generate_pcap, save_pcap, PcapGenParams};
-use crate::pcap_editor::{self, EditReport, EditRequest};
-use crate::regex_matcher::RegexMatcher;
-use crate::md5_utils::{Md5Request, Md5Response, process_md5_request, process_md5_bytes};
-use crate::string_converter::{StringConvertRequest, StringConvertResponse, process_string_conversion};
-use crate::cron_utils::{self, CronBuildRequest, CronBuildResponse, CronExplainRequest, CronExplainResponse};
-use crate::base64_utils::{self, Base64DecodeRequest, Base64DecodeResponse, Base64EncodeRequest, Base64EncodeResponse};
-use crate::json_utils::{self, JsonFormatRequest, JsonFormatResponse, JsonSearchRequest, JsonSearchResponse};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+/// 真正的 blocking 工作并发上限。与鉴权层的请求 permit 分离：即使 HTTP 超时
+/// 丢弃了 handler future，阻塞任务仍持有 permit 直到真正结束，不会让超时任务
+/// 继续无限堆积。
+fn blocking_semaphore() -> &'static Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+/// 把 CPU / 文件密集工作移出 Tokio worker，避免几个大请求饿死 UI 自身请求。
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = blocking_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "阻塞任务调度器已关闭".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|error| format!("后台任务执行失败: {error}"))
+}
+
+/// JSON 提取器：把 axum 默认的 text/plain extractor 错误统一成
+/// `{success:false,error,..}` JSON，前端无需猜测响应格式。
+struct ApiJson<T>(T);
+
+#[axum::async_trait]
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(ApiJson(value)),
+            Err(rejection) => {
+                let status = rejection.status();
+                Err((
+                    status,
+                    Json(ApiResponse::<serde_json::Value>::error(format!(
+                        "请求体解析失败: {rejection}"
+                    ))),
+                )
+                    .into_response())
+            }
+        }
+    }
+}
+
+/// 查询串提取器：错误也统一为 JSON 包装，避免前端拿到 text/plain。
+struct ApiQuery<T>(T);
+
+#[axum::async_trait]
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(ApiQuery(value)),
+            Err(rejection) => {
+                let status = rejection.status();
+                Err((
+                    status,
+                    Json(ApiResponse::<serde_json::Value>::error(format!(
+                        "查询参数解析失败: {rejection}"
+                    ))),
+                )
+                    .into_response())
+            }
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct ApiResponse<T> {
@@ -101,6 +199,8 @@ struct RegexMatchResponse {
     test_string: String,
     match_count: usize,
     matches: Vec<MatchResult>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -111,8 +211,7 @@ struct MatchResult {
 }
 
 pub fn create_network_routes() -> Router {
-    Router::new()
-        .route("/convert", post(network_convert))
+    Router::new().route("/convert", post(network_convert))
 }
 
 pub fn create_packet_routes() -> Router {
@@ -129,31 +228,36 @@ pub fn create_pcap_routes() -> Router {
 }
 
 pub fn create_pcapedit_routes() -> Router {
-    // 请求体即上传的 pcap 原始字节（可能较大），解除默认 2MB 上限
+    // 请求体即上传的 pcap 原始字节；与 pcapflow 一致限制到 500 MB。
     Router::new()
-        .route("/preview", post(pcapedit_preview).layer(DefaultBodyLimit::disable()))
-        .route("/modify", post(pcapedit_modify).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/preview",
+            post(pcapedit_preview).layer(DefaultBodyLimit::max(500 * 1024 * 1024)),
+        )
+        .route(
+            "/modify",
+            post(pcapedit_modify).layer(DefaultBodyLimit::max(500 * 1024 * 1024)),
+        )
 }
 
 pub fn create_regex_routes() -> Router {
-    Router::new()
-        .route("/match", post(regex_match))
+    Router::new().route("/match", post(regex_match))
 }
 
 pub fn create_md5_routes() -> Router {
     Router::new()
-        .route("/calculate", post(md5_calculate))
+        // 文本 MD5：只接受 text 字段；旧实现的任意本地 file_path 已移除。
+        .route("/calculate", post(md5_calculate_text))
         // 文件 MD5：前端直接上传文件字节（浏览器拿不到本地真实路径），
-        // 解除默认 2MB 请求体上限，以支持较大文件。
+        // 限制到 64 MiB，与 md5_utils 的流式哈希上限一致。
         .route(
             "/calculate_file",
-            post(md5_calculate_file).layer(DefaultBodyLimit::disable()),
+            post(md5_calculate_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
 }
 
 pub fn create_string_routes() -> Router {
-    Router::new()
-        .route("/convert", post(string_convert))
+    Router::new().route("/convert", post(string_convert))
 }
 
 pub fn create_cron_routes() -> Router {
@@ -170,14 +274,39 @@ pub fn create_base64_routes() -> Router {
 
 pub fn create_json_routes() -> Router {
     Router::new()
-        // 待格式化/搜索的 JSON 可能较大，解除默认 2MB 请求体上限
-        .route("/format", post(json_format).layer(DefaultBodyLimit::disable()))
-        .route("/search", post(json_search).layer(DefaultBodyLimit::disable()))
+        // 待格式化/搜索的 JSON 可能较大，但限制到 64 MB。
+        .route(
+            "/format",
+            post(json_format).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/search",
+            post(json_search).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
 }
 
-async fn network_convert(
-    Json(request): Json<NetworkConvertRequest>
-) -> impl IntoResponse {
+pub fn create_doc_routes() -> Router {
+    // 待转换的文档可能较大（长文 / 带表格），放宽到 8MB 请求体
+    Router::new().route(
+        "/convert",
+        post(doc_convert).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+    )
+}
+
+pub fn create_pcapflow_routes() -> Router {
+    // PCAP 原始字节放在请求体，查询串放过滤 / 验证模式参数；抓包文件最大 500 MB
+    Router::new()
+        .route(
+            "/analyze",
+            post(pcapflow_analyze).layer(DefaultBodyLimit::max(500 * 1024 * 1024)),
+        )
+        .route(
+            "/export",
+            post(pcapflow_export).layer(DefaultBodyLimit::max(500 * 1024 * 1024)),
+        )
+}
+
+async fn network_convert(ApiJson(request): ApiJson<NetworkConvertRequest>) -> impl IntoResponse {
     let utils = NetworkUtils::new();
     let result = match request.conversion_type.as_str() {
         "ip_to_network" => utils.ip_to_network_order(&request.value),
@@ -186,7 +315,16 @@ async fn network_convert(
         "port_to_host" => utils.port_to_host_order(&request.value),
         "int_to_network" => utils.int_to_network_order(&request.value),
         "int_to_host" => utils.int_to_host_order(&request.value),
-        _ => "无效的转换类型".to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<NetworkConvertResponse>::error(format!(
+                    "无效的转换类型: {}",
+                    request.conversion_type
+                ))),
+            )
+                .into_response();
+        }
     };
 
     let response = NetworkConvertResponse {
@@ -195,94 +333,147 @@ async fn network_convert(
         conversion_type: request.conversion_type,
     };
 
-    Json(ApiResponse::success(response))
+    Json(ApiResponse::success(response)).into_response()
 }
 
-async fn packet_analyze(
-    Json(request): Json<PacketAnalyzeRequest>
-) -> impl IntoResponse {
-    let mut analyzer = PacketAnalyzer::new();
-    analyzer.set_hex_input(&request.hex_data);
-    let analysis = analyzer.analyze_hex();
+async fn packet_analyze(ApiJson(request): ApiJson<PacketAnalyzeRequest>) -> impl IntoResponse {
+    let result = run_blocking(move || {
+        let mut analyzer = PacketAnalyzer::new();
+        analyzer.set_hex_input(&request.hex_data);
+        let analysis = analyzer.analyze_hex();
+        let packet_length = analyzer.get_packet_length();
+        (request.hex_data, analysis, packet_length)
+    })
+    .await;
 
-    let response = PacketAnalyzeResponse {
-        hex_data: request.hex_data,
-        analysis,
-        packet_length: analyzer.get_packet_length(),
-    };
-
-    Json(ApiResponse::success(response))
-}
-
-/// 导出报文为 PCAP 并保存到目录（output_dir 为空则写入进程当前目录），
-/// 文件名缺省用 `packet_<时间戳>.pcap`。与「PCAP 生成 / 修改」的保存行为一致。
-async fn packet_export(
-    Json(request): Json<PacketExportRequest>
-) -> impl IntoResponse {
-    let mut analyzer = PacketAnalyzer::new();
-    analyzer.set_hex_input(&request.hex_data);
-
-    let bytes = match analyzer.export_pcap_bytes() {
-        Ok(b) => b,
-        Err(e) => {
-            let err = ApiResponse::<serde_json::Value>::error(e.to_string());
-            return (StatusCode::BAD_REQUEST, Json(err)).into_response();
+    let (hex_data, analysis, packet_length) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<PacketAnalyzeResponse>::error(error)),
+            )
+                .into_response();
         }
     };
+    if analysis.starts_with("错误:") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<PacketAnalyzeResponse>::error(analysis)),
+        )
+            .into_response();
+    }
+    Json(ApiResponse::success(PacketAnalyzeResponse {
+        hex_data,
+        analysis,
+        packet_length,
+    }))
+    .into_response()
+}
 
-    match crate::pcap_generator::write_pcap_to_dir(
-        &bytes,
-        request.output_dir.as_deref(),
-        request.filename.as_deref(),
-        "packet",
-    ) {
-        Ok((filename, path, size)) => Json(ApiResponse::success(serde_json::json!({
+/// 导出报文为 PCAP 并保存到目录（output_dir 为空则写入用户下载目录/common_tools），
+/// 文件名缺省用 `packet_<时间戳>.pcap`。与「PCAP 生成 / 修改」的保存行为一致。
+async fn packet_export(ApiJson(request): ApiJson<PacketExportRequest>) -> impl IntoResponse {
+    let result = run_blocking(move || -> Result<(String, String, usize), String> {
+        let mut analyzer = PacketAnalyzer::new();
+        analyzer.set_hex_input(&request.hex_data);
+        let bytes = analyzer.export_pcap_bytes().map_err(|e| e.to_string())?;
+        crate::pcap_generator::write_pcap_to_dir(
+            &bytes,
+            request.output_dir.as_deref(),
+            request.filename.as_deref(),
+            "packet",
+        )
+    })
+    .await;
+
+    match result {
+        Ok(Ok((filename, path, size))) => Json(ApiResponse::success(serde_json::json!({
             "filename": filename,
             "path": path,
             "size": size,
         })))
         .into_response(),
-        Err(e) => {
+        Ok(Err(e)) => {
             let err = ApiResponse::<serde_json::Value>::error(e);
             (StatusCode::BAD_REQUEST, Json(err)).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(e)),
+        )
+            .into_response(),
     }
 }
 
-async fn packet_download(
-    Json(request): Json<PacketAnalyzeRequest>
-) -> impl IntoResponse {
-    let mut analyzer = PacketAnalyzer::new();
-    analyzer.set_hex_input(&request.hex_data);
-
-    match analyzer.export_pcap_bytes() {
-        Ok(pcap_data) => {
+async fn packet_download(ApiJson(request): ApiJson<PacketAnalyzeRequest>) -> impl IntoResponse {
+    let result = run_blocking(move || {
+        let mut analyzer = PacketAnalyzer::new();
+        analyzer.set_hex_input(&request.hex_data);
+        analyzer.export_pcap_bytes().map_err(|e| e.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(pcap_data)) => {
             let headers = AppendHeaders([
-                (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
-                (header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=packet.pcap")),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=packet.pcap"),
+                ),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
             ]);
             (headers, pcap_data).into_response()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let error_response = ApiResponse::<serde_json::Value>::error(e.to_string());
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
+            (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(e)),
+        )
+            .into_response(),
     }
 }
 
 // ============================  PCAP 流量生成  ============================
-fn default_sessions() -> u32 { 1 }
-fn default_src_ip() -> String { "10.10.1.100".to_string() }
-fn default_dst_ip() -> String { "192.168.1.100".to_string() }
-fn default_src_port() -> String { "30000-40000".to_string() }
-fn default_dst_port() -> String { "80".to_string() }
-fn default_http_host() -> String { "example.com".to_string() }
-fn default_protocol() -> String { "tcp".to_string() }
-fn default_tcp_mode() -> String { "handshake".to_string() }
-fn default_ftp_mode() -> String { "passive".to_string() }
-fn default_icmp_count() -> u32 { 1 }
-fn default_mtu() -> u32 { 1500 }
+fn default_sessions() -> u32 {
+    1
+}
+fn default_src_ip() -> String {
+    "10.10.1.100".to_string()
+}
+fn default_dst_ip() -> String {
+    "192.168.1.100".to_string()
+}
+fn default_src_port() -> String {
+    "30000-40000".to_string()
+}
+fn default_dst_port() -> String {
+    "80".to_string()
+}
+fn default_http_host() -> String {
+    "example.com".to_string()
+}
+fn default_protocol() -> String {
+    "tcp".to_string()
+}
+fn default_tcp_mode() -> String {
+    "handshake".to_string()
+}
+fn default_ftp_mode() -> String {
+    "passive".to_string()
+}
+fn default_icmp_count() -> u32 {
+    1
+}
+fn default_mtu() -> u32 {
+    1500
+}
 
 #[derive(Deserialize)]
 struct PcapGenerateRequest {
@@ -373,40 +564,56 @@ fn pcap_params_from(request: &PcapGenerateRequest) -> PcapGenParams {
     }
 }
 
-async fn pcap_generate(
-    Json(request): Json<PcapGenerateRequest>
-) -> impl IntoResponse {
+async fn pcap_generate(ApiJson(request): ApiJson<PcapGenerateRequest>) -> impl IntoResponse {
     let params = pcap_params_from(&request);
 
-    match generate_pcap(&params) {
-        Ok(result) => {
+    match run_blocking(move || generate_pcap(&params)).await {
+        Ok(Ok(result)) => {
             let headers = AppendHeaders([
-                (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
-                (header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=generated.pcap")),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=generated.pcap"),
+                ),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (HeaderName::from_static("x-session-count"),
-                 HeaderValue::from_str(&result.session_count.to_string()).unwrap()),
-                (HeaderName::from_static("x-packet-count"),
-                 HeaderValue::from_str(&result.packet_count.to_string()).unwrap()),
-                (HeaderName::from_static("x-flow"),
-                 HeaderValue::from_str(&result.flow).unwrap_or(HeaderValue::from_static(""))),
+                (
+                    HeaderName::from_static("x-session-count"),
+                    HeaderValue::from_str(&result.session_count.to_string()).unwrap(),
+                ),
+                (
+                    HeaderName::from_static("x-packet-count"),
+                    HeaderValue::from_str(&result.packet_count.to_string()).unwrap(),
+                ),
+                (
+                    HeaderName::from_static("x-flow"),
+                    HeaderValue::from_str(&result.flow).unwrap_or(HeaderValue::from_static("")),
+                ),
             ]);
             (headers, result.pcap).into_response()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let error_response = ApiResponse::<serde_json::Value>::error(e);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(e)),
+        )
+            .into_response(),
     }
 }
 
-/// 生成并保存到目录（output_dir 为空则写入进程当前目录），返回文件名与完整路径。
-async fn pcap_save(
-    Json(request): Json<PcapGenerateRequest>
-) -> impl IntoResponse {
+/// 生成并保存到目录（output_dir 为空则写入用户下载目录/common_tools），返回文件名与完整路径。
+async fn pcap_save(ApiJson(request): ApiJson<PcapGenerateRequest>) -> impl IntoResponse {
     let params = pcap_params_from(&request);
-    match save_pcap(&params, request.output_dir.as_deref(), request.filename.as_deref()) {
-        Ok(saved) => Json(ApiResponse::success(serde_json::json!({
+    let output_dir = request.output_dir.clone();
+    let filename = request.filename.clone();
+    match run_blocking(move || save_pcap(&params, output_dir.as_deref(), filename.as_deref())).await
+    {
+        Ok(Ok(saved)) => Json(ApiResponse::success(serde_json::json!({
             "filename": saved.filename,
             "path": saved.path,
             "session_count": saved.session_count,
@@ -415,60 +622,123 @@ async fn pcap_save(
             "size": saved.size,
         })))
         .into_response(),
-        Err(e) => {
+        Ok(Err(e)) => {
             let error_response = ApiResponse::<serde_json::Value>::error(e);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(e)),
+        )
+            .into_response(),
     }
 }
 
-async fn regex_match(
-    Json(request): Json<RegexMatchRequest>
-) -> impl IntoResponse {
-    let mut matcher = RegexMatcher::new();
-    matcher.set_pattern(&request.pattern);
-    matcher.set_test_string(&request.test_string);
-    matcher.set_case_sensitive(request.case_sensitive);
-    matcher.set_multi_line(request.multi_line);
-    matcher.set_dot_all(request.dot_all);
+async fn regex_match(ApiJson(request): ApiJson<RegexMatchRequest>) -> impl IntoResponse {
+    let pattern = request.pattern;
+    let test_string = request.test_string;
+    let pattern_response = pattern.clone();
+    let test_string_response = test_string.clone();
+    let case_sensitive = request.case_sensitive;
+    let multi_line = request.multi_line;
+    let dot_all = request.dot_all;
+    let outcome = run_blocking(move || {
+        let mut matcher = RegexMatcher::new();
+        matcher.set_pattern(&pattern);
+        matcher.set_test_string(&test_string);
+        matcher.set_case_sensitive(case_sensitive);
+        matcher.set_multi_line(multi_line);
+        matcher.set_dot_all(dot_all);
+        matcher.try_perform_match()
+    })
+    .await;
 
-    let results = matcher.perform_match();
-    let matches: Vec<MatchResult> = results.iter().map(|(pos, text, groups)| {
-        MatchResult {
+    let outcome = match outcome {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<RegexMatchResponse>::error(error)),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<RegexMatchResponse>::error(error)),
+            )
+                .into_response();
+        }
+    };
+    let matches: Vec<MatchResult> = outcome
+        .matches
+        .iter()
+        .map(|(pos, text, groups)| MatchResult {
             position: *pos,
             matched_text: text.clone(),
             groups: groups.clone(),
-        }
-    }).collect();
-
-    let response = RegexMatchResponse {
-        pattern: request.pattern,
-        test_string: request.test_string,
-        match_count: matches.len(),
+        })
+        .collect();
+    let match_count = matches.len();
+    Json(ApiResponse::success(RegexMatchResponse {
+        pattern: pattern_response,
+        test_string: test_string_response,
+        match_count,
         matches,
-    };
-
-    Json(ApiResponse::success(response))
+        truncated: outcome.truncated,
+    }))
+    .into_response()
 }
 
-async fn md5_calculate(
-    Json(request): Json<Md5Request>
-) -> impl IntoResponse {
-    let response = process_md5_request(request);
-    Json(ApiResponse::success(response))
+#[derive(Deserialize)]
+struct Md5TextRequest {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// 文本 MD5。该接口不再接受任何服务器文件路径。
+async fn md5_calculate_text(ApiJson(request): ApiJson<Md5TextRequest>) -> impl IntoResponse {
+    let Some(text) = request.text else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<Md5Response>::error(
+                "请提供 text 字段（本接口不再接受 file_path）".to_string(),
+            )),
+        )
+            .into_response();
+    };
+    let response = crate::md5_utils::Md5Response {
+        success: true,
+        md5_hash: Some(crate::md5_utils::calculate_text_md5(&text)),
+        input_type: "text".to_string(),
+        input_size: Some(text.len()),
+        error: None,
+    };
+    Json(ApiResponse::success(response)).into_response()
 }
 
 /// 文件 MD5：请求体即文件原始字节，直接对内容求 MD5。
 async fn md5_calculate_file(body: Bytes) -> impl IntoResponse {
     if body.is_empty() {
-        return Json(ApiResponse::<Md5Response>::error("未接收到文件内容".to_string()));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<Md5Response>::error(
+                "未接收到文件内容".to_string(),
+            )),
+        )
+            .into_response();
     }
-    Json(ApiResponse::success(process_md5_bytes(&body)))
+    match run_blocking(move || process_md5_bytes(&body)).await {
+        Ok(response) => Json(ApiResponse::success(response)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<Md5Response>::error(error)),
+        )
+            .into_response(),
+    }
 }
 
-async fn string_convert(
-    Json(request): Json<StringConvertRequest>
-) -> impl IntoResponse {
+async fn string_convert(ApiJson(request): ApiJson<StringConvertRequest>) -> impl IntoResponse {
     match process_string_conversion(request) {
         Ok(response) => Json(ApiResponse::success(response)).into_response(),
         Err(error) => {
@@ -479,36 +749,41 @@ async fn string_convert(
 }
 
 /// 解析 CRON 表达式：给出中文说明与未来若干次执行时间。
-async fn cron_explain(
-    Json(request): Json<CronExplainRequest>
-) -> impl IntoResponse {
+async fn cron_explain(ApiJson(request): ApiJson<CronExplainRequest>) -> impl IntoResponse {
     let count = request.count.unwrap_or(7);
-    match cron_utils::explain(&request.expression, count) {
-        Ok(response) => Json(ApiResponse::success(response)).into_response(),
-        Err(error) => {
+    let expression = request.expression;
+    match run_blocking(move || cron_utils::explain(&expression, count)).await {
+        Ok(Ok(response)) => Json(ApiResponse::success(response)).into_response(),
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<CronExplainResponse>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }
 
 /// 由「每周 / 每天 / 每小时 / 每 N 分钟 / 每 N 秒」等选项生成 CRON 表达式。
-async fn cron_build(
-    Json(request): Json<CronBuildRequest>
-) -> impl IntoResponse {
-    match cron_utils::build(&request) {
-        Ok(response) => Json(ApiResponse::success(response)).into_response(),
-        Err(error) => {
+async fn cron_build(ApiJson(request): ApiJson<CronBuildRequest>) -> impl IntoResponse {
+    match run_blocking(move || cron_utils::build(&request)).await {
+        Ok(Ok(response)) => Json(ApiResponse::success(response)).into_response(),
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<CronBuildResponse>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }
 
 /// 文本 / 十六进制 → Base64（可选 URL 安全字母表、填充、换行宽度）。
-async fn base64_encode(
-    Json(request): Json<Base64EncodeRequest>
-) -> impl IntoResponse {
+async fn base64_encode(ApiJson(request): ApiJson<Base64EncodeRequest>) -> impl IntoResponse {
     match base64_utils::process_encode(&request) {
         Ok(response) => Json(ApiResponse::success(response)).into_response(),
         Err(error) => {
@@ -519,9 +794,7 @@ async fn base64_encode(
 }
 
 /// Base64 → 文本 / 十六进制转储（两种字母表通吃，允许缺失填充）。
-async fn base64_decode(
-    Json(request): Json<Base64DecodeRequest>
-) -> impl IntoResponse {
+async fn base64_decode(ApiJson(request): ApiJson<Base64DecodeRequest>) -> impl IntoResponse {
     match base64_utils::process_decode(&request) {
         Ok(response) => Json(ApiResponse::success(response)).into_response(),
         Err(error) => {
@@ -532,28 +805,127 @@ async fn base64_decode(
 }
 
 /// JSON 格式化：美化 / 压缩，可选排序键与转义非 ASCII；同时返回结构统计。
-async fn json_format(
-    Json(request): Json<JsonFormatRequest>
-) -> impl IntoResponse {
-    match json_utils::format(&request) {
-        Ok(response) => Json(ApiResponse::success(response)).into_response(),
-        Err(error) => {
+async fn json_format(ApiJson(request): ApiJson<JsonFormatRequest>) -> impl IntoResponse {
+    match run_blocking(move || json_utils::format(&request)).await {
+        Ok(Ok(response)) => Json(ApiResponse::success(response)).into_response(),
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<JsonFormatResponse>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }
 
 /// JSON 字段搜索：按键名 / 值 / 两者匹配，或用 JSONPath 简版按路径查询。
-async fn json_search(
-    Json(request): Json<JsonSearchRequest>
-) -> impl IntoResponse {
-    match json_utils::search(&request) {
-        Ok(response) => Json(ApiResponse::success(response)).into_response(),
-        Err(error) => {
+async fn json_search(ApiJson(request): ApiJson<JsonSearchRequest>) -> impl IntoResponse {
+    match run_blocking(move || json_utils::search(&request)).await {
+        Ok(Ok(response)) => Json(ApiResponse::success(response)).into_response(),
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<JsonSearchResponse>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
+    }
+}
+
+// ============================  文档转换  ============================
+/// 文档转换请求：content 为 Markdown 或 HTML 正文，input_format 取 auto / markdown / html。
+#[derive(Deserialize)]
+struct DocConvertRequest {
+    content: String,
+    #[serde(default)]
+    input_format: Option<String>,
+}
+
+/// 把 Markdown / HTML 转换为飞书文档、Confluence 可粘贴的多种格式。
+async fn doc_convert(ApiJson(request): ApiJson<DocConvertRequest>) -> impl IntoResponse {
+    let content = request.content;
+    let input_format = request.input_format.unwrap_or_else(|| "auto".to_string());
+    match run_blocking(move || doc_converter::convert(&content, &input_format)).await {
+        Ok(Ok(result)) => Json(ApiResponse::success(result)).into_response(),
+        Ok(Err(error)) => {
+            let error_response = ApiResponse::<DocConvertResult>::error(error);
+            (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
+    }
+}
+
+// ============================  PCAP 流分析  ============================
+// 请求体即上传的 pcap 原始字节，过滤 / 阻断验证 / 排序参数放在查询串，避免 base64 膨胀。
+/// 分析 PCAP：常规流列表或 NPatch 阻断验证报告。
+async fn pcapflow_analyze(
+    ApiQuery(query): ApiQuery<PcapFlowQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let body = if body.is_empty() { None } else { Some(body) };
+    match run_blocking(move || pcap_flow::analyze_cached(body.as_deref(), &query)).await {
+        Ok(Ok((report, cache_id))) => match serde_json::to_value(report) {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("cache_id".to_string(), serde_json::json!(cache_id));
+                }
+                Json(ApiResponse::success(value)).into_response()
+            }
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<serde_json::Value>::error(format!(
+                    "分析结果序列化失败: {error}"
+                ))),
+            )
+                .into_response(),
+        },
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
+    }
+}
+
+/// 把「未成功阻断」的流导出为 PCAP 并保存到目录，返回文件名 / 路径 / 统计。
+async fn pcapflow_export(
+    ApiQuery(query): ApiQuery<PcapFlowQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<serde_json::Value>::error(
+                "未接收到 PCAP 文件内容".to_string(),
+            )),
+        )
+            .into_response();
+    }
+    match run_blocking(move || pcap_flow::export_to_dir(&body, &query)).await {
+        Ok(Ok(outcome)) => Json(ApiResponse::success(outcome.to_json())).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }
 
@@ -602,49 +974,73 @@ impl PcapEditQuery {
 }
 
 /// 预览：仅统计匹配情况与改写前后样例，不落盘。
-async fn pcapedit_preview(
-    Query(q): Query<PcapEditQuery>,
-    body: Bytes,
-) -> impl IntoResponse {
-    match pcap_editor::process(&body, &q.to_request(), false) {
-        Ok((report, _)) => Json(ApiResponse::success(report)).into_response(),
-        Err(error) => {
+async fn pcapedit_preview(ApiQuery(q): ApiQuery<PcapEditQuery>, body: Bytes) -> impl IntoResponse {
+    let request = q.to_request();
+    match run_blocking(move || pcap_editor::process(&body, &request, false)).await {
+        Ok(Ok((report, _))) => Json(ApiResponse::success(report)).into_response(),
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<EditReport>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }
 
 /// 修改并保存：按五元组改写 IP/MAC 后写入目录，返回文件名、路径与统计。
-async fn pcapedit_modify(
-    Query(q): Query<PcapEditQuery>,
-    body: Bytes,
-) -> impl IntoResponse {
-    match pcap_editor::process(&body, &q.to_request(), true) {
-        Ok((report, Some(bytes))) => {
-            let out_dir = if q.output_dir.trim().is_empty() { None } else { Some(q.output_dir.as_str()) };
-            let out_name = if q.filename.trim().is_empty() { None } else { Some(q.filename.as_str()) };
-            match pcap_editor::save(&bytes, out_dir, out_name) {
-                Ok(saved) => Json(ApiResponse::success(serde_json::json!({
+async fn pcapedit_modify(ApiQuery(q): ApiQuery<PcapEditQuery>, body: Bytes) -> impl IntoResponse {
+    let out_dir = if q.output_dir.trim().is_empty() {
+        None
+    } else {
+        Some(q.output_dir.clone())
+    };
+    let out_name = if q.filename.trim().is_empty() {
+        None
+    } else {
+        Some(q.filename.clone())
+    };
+    let request = q.to_request();
+    let processed = run_blocking(move || pcap_editor::process(&body, &request, true)).await;
+    match processed {
+        Ok(Ok((report, Some(bytes)))) => {
+            let saved = run_blocking(move || {
+                pcap_editor::save(&bytes, out_dir.as_deref(), out_name.as_deref())
+            })
+            .await;
+            match saved {
+                Ok(Ok(saved)) => Json(ApiResponse::success(serde_json::json!({
                     "filename": saved.filename,
                     "path": saved.path,
                     "size": saved.size,
                     "report": report,
                 })))
                 .into_response(),
-                Err(e) => {
+                Ok(Err(e)) => {
                     let error_response = ApiResponse::<serde_json::Value>::error(e);
                     (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
                 }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiResponse::<serde_json::Value>::error(e)),
+                )
+                    .into_response(),
             }
         }
-        Ok((_, None)) => {
+        Ok(Ok((_, None))) => {
             let error_response = ApiResponse::<serde_json::Value>::error("未生成输出".to_string());
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             let error_response = ApiResponse::<serde_json::Value>::error(error);
             (StatusCode::BAD_REQUEST, Json(error_response)).into_response()
         }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<serde_json::Value>::error(error)),
+        )
+            .into_response(),
     }
 }

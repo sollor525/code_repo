@@ -61,7 +61,8 @@ impl PacketAnalyzer {
                         let ip_header_start = 14;
                         let ip_version = (bytes[ip_header_start] >> 4) & 0xF;
                         let header_len = (bytes[ip_header_start] & 0xF) * 4;
-                        let total_len = (bytes[ip_header_start + 2] as u16) << 8 | bytes[ip_header_start + 3] as u16;
+                        let total_len = (bytes[ip_header_start + 2] as u16) << 8
+                            | bytes[ip_header_start + 3] as u16;
                         let protocol = bytes[ip_header_start + 9];
                         let src_ip = &bytes[ip_header_start + 12..ip_header_start + 16];
                         let dst_ip = &bytes[ip_header_start + 16..ip_header_start + 20];
@@ -74,10 +75,14 @@ impl PacketAnalyzer {
                         result.push_str(&format!("目标IP: {}\n", format_ipv4(dst_ip)));
 
                         // 如果是TCP或UDP，解析端口
-                        if (protocol == 6 || protocol == 17) && bytes.len() >= (ip_header_start + header_len as usize + 4) {
+                        if (protocol == 6 || protocol == 17)
+                            && bytes.len() >= (ip_header_start + header_len as usize + 4)
+                        {
                             let transport_header_start = ip_header_start + header_len as usize;
-                            let src_port = (bytes[transport_header_start] as u16) << 8 | bytes[transport_header_start + 1] as u16;
-                            let dst_port = (bytes[transport_header_start + 2] as u16) << 8 | bytes[transport_header_start + 3] as u16;
+                            let src_port = (bytes[transport_header_start] as u16) << 8
+                                | bytes[transport_header_start + 1] as u16;
+                            let dst_port = (bytes[transport_header_start + 2] as u16) << 8
+                                | bytes[transport_header_start + 3] as u16;
 
                             result.push_str(&format!("源端口: {}\n", src_port));
                             result.push_str(&format!("目标端口: {}\n", dst_port));
@@ -86,7 +91,7 @@ impl PacketAnalyzer {
                 }
 
                 result
-            },
+            }
             Err(_) => {
                 self.packet_length = 0;
                 String::from("错误: 无法解码十六进制数据")
@@ -130,7 +135,8 @@ impl PacketAnalyzer {
                     use std::time::Duration;
 
                     let packet = PcapPacket {
-                        timestamp: Duration::from_secs(seconds as u64) + Duration::from_micros(micros as u64),
+                        timestamp: Duration::from_secs(seconds as u64)
+                            + Duration::from_micros(micros as u64),
                         data: Cow::Borrowed(&bytes),
                         orig_len: bytes.len() as u32,
                     };
@@ -138,10 +144,8 @@ impl PacketAnalyzer {
                     writer.write_packet(&packet)?;
                 }
                 Ok(buffer)
-            },
-            Err(_) => {
-                Err("无法解码十六进制数据，无法导出PCAP".into())
             }
+            Err(_) => Err("无法解码十六进制数据，无法导出PCAP".into()),
         }
     }
 }

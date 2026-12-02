@@ -26,7 +26,10 @@ pub struct GenOptions {
 
 impl Default for GenOptions {
     fn default() -> Self {
-        Self { mtu: 1500, payload_size: 0 }
+        Self {
+            mtu: 1500,
+            payload_size: 0,
+        }
     }
 }
 

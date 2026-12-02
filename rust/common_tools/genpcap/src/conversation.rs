@@ -59,13 +59,29 @@ impl TcpConversation {
     fn push(&mut self, from_client: bool, flags: u16, ack: u32, data: &[u8]) {
         let params = if from_client {
             TcpPacketWithDataParams::new(
-                self.src_mac, self.dst_mac, self.src_ip, self.dst_ip,
-                self.src_port, self.dst_port, self.cseq, ack, flags, data.to_vec(),
+                self.src_mac,
+                self.dst_mac,
+                self.src_ip,
+                self.dst_ip,
+                self.src_port,
+                self.dst_port,
+                self.cseq,
+                ack,
+                flags,
+                data.to_vec(),
             )
         } else {
             TcpPacketWithDataParams::new(
-                self.dst_mac, self.src_mac, self.dst_ip, self.src_ip,
-                self.dst_port, self.src_port, self.sseq, ack, flags, data.to_vec(),
+                self.dst_mac,
+                self.src_mac,
+                self.dst_ip,
+                self.src_ip,
+                self.dst_port,
+                self.src_port,
+                self.sseq,
+                ack,
+                flags,
+                data.to_vec(),
             )
         };
         self.packets.push(build_tcp_packet_with_data(params));
@@ -89,11 +105,24 @@ impl TcpConversation {
     }
 
     /// 按 MSS 切分数据；mss==0 或数据较小时返回单块。
+    ///
+    /// 额外用「单个 IP 数据报可承载的 TCP 载荷」做硬上限：即使调用方把 mss 设为 0
+    /// （不分段）或传入超大载荷，也不会构造出 IP 总长度字段溢出的畸形帧。
     fn segments<'a>(&self, data: &'a [u8]) -> Vec<&'a [u8]> {
-        if self.mss == 0 || data.len() <= self.mss {
+        let hard_max = if self.src_ip.is_ipv4() {
+            65_535 - 20 - 20 // IPv4 总长度上限 − IP 头 − TCP 头
+        } else {
+            65_535 - 20 // IPv6 payload length 上限 − TCP 头
+        };
+        let mss = if self.mss == 0 {
+            hard_max
+        } else {
+            self.mss.min(hard_max)
+        };
+        if data.len() <= mss {
             vec![data]
         } else {
-            data.chunks(self.mss).collect()
+            data.chunks(mss).collect()
         }
     }
 
@@ -105,7 +134,11 @@ impl TcpConversation {
         let segs = self.segments(data);
         let last = segs.len() - 1;
         for (i, seg) in segs.iter().enumerate() {
-            let flags = if i == last { TcpFlags::PSH | TcpFlags::ACK } else { TcpFlags::ACK };
+            let flags = if i == last {
+                TcpFlags::PSH | TcpFlags::ACK
+            } else {
+                TcpFlags::ACK
+            };
             self.push(true, flags, self.sseq, seg);
             self.cseq = self.cseq.wrapping_add(seg.len() as u32);
         }
@@ -120,7 +153,11 @@ impl TcpConversation {
         let segs = self.segments(data);
         let last = segs.len() - 1;
         for (i, seg) in segs.iter().enumerate() {
-            let flags = if i == last { TcpFlags::PSH | TcpFlags::ACK } else { TcpFlags::ACK };
+            let flags = if i == last {
+                TcpFlags::PSH | TcpFlags::ACK
+            } else {
+                TcpFlags::ACK
+            };
             self.push(false, flags, self.cseq, seg);
             self.sseq = self.sseq.wrapping_add(seg.len() as u32);
         }

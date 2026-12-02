@@ -13,12 +13,23 @@ impl NetworkUtils {
     pub fn ip_to_network_order(&self, ip_str: &str) -> String {
         if let Ok(ipv4) = ip_str.parse::<Ipv4Addr>() {
             let octets = ipv4.octets();
-            return format!("0x{:02X}{:02X}{:02X}{:02X}", octets[0], octets[1], octets[2], octets[3]);
+            return format!(
+                "0x{:02X}{:02X}{:02X}{:02X}",
+                octets[0], octets[1], octets[2], octets[3]
+            );
         } else if let Ok(ipv6) = ip_str.parse::<Ipv6Addr>() {
             let segments = ipv6.segments();
-            return format!("0x{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}",
-                segments[0], segments[1], segments[2], segments[3],
-                segments[4], segments[5], segments[6], segments[7]);
+            return format!(
+                "0x{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}",
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                segments[4],
+                segments[5],
+                segments[6],
+                segments[7]
+            );
         }
         "无效的IP地址格式".to_string()
     }
@@ -42,12 +53,19 @@ impl NetworkUtils {
                     if bytes.len() == 16 {
                         let mut segments = [0u16; 8];
                         for i in 0..8 {
-                            segments[i] = ((bytes[i*2] as u16) << 8) | (bytes[i*2+1] as u16);
+                            segments[i] = ((bytes[i * 2] as u16) << 8) | (bytes[i * 2 + 1] as u16);
                         }
                         return Ipv6Addr::new(
-                            segments[0], segments[1], segments[2], segments[3],
-                            segments[4], segments[5], segments[6], segments[7]
-                        ).to_string();
+                            segments[0],
+                            segments[1],
+                            segments[2],
+                            segments[3],
+                            segments[4],
+                            segments[5],
+                            segments[6],
+                            segments[7],
+                        )
+                        .to_string();
                     }
                 }
             }
@@ -64,7 +82,10 @@ impl NetworkUtils {
         }
         // 处理十六进制格式
         else if port_str.starts_with("0x") || port_str.starts_with("0X") {
-            if let Ok(port) = u16::from_str_radix(port_str.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+            if let Ok(port) = u16::from_str_radix(
+                port_str.trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            ) {
                 let network_order = port.to_be();
                 return format!("0x{:04X} ({})", network_order, network_order);
             }
@@ -80,7 +101,10 @@ impl NetworkUtils {
         }
         // 处理十六进制格式
         else if port_str.starts_with("0x") || port_str.starts_with("0X") {
-            if let Ok(port) = u16::from_str_radix(port_str.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+            if let Ok(port) = u16::from_str_radix(
+                port_str.trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            ) {
                 let host_order = u16::from_be(port);
                 return format!("{} (0x{:04X})", host_order, host_order);
             }

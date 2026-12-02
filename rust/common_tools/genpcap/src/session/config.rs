@@ -1,8 +1,10 @@
 // TCP会话配置
 
-use crate::core::{IpRange, PortRange, NetworkConnection, ApplicationFlowType, BuildError, session::TcpSession};
-use crate::core::session::{TcpMode, HttpConfig};
-use crate::session::{SessionFactory, SessionBuilder};
+use crate::core::session::{HttpConfig, TcpMode};
+use crate::core::{
+    session::TcpSession, ApplicationFlowType, BuildError, IpRange, NetworkConnection, PortRange,
+};
+use crate::session::{SessionBuilder, SessionFactory};
 use std::net::{IpAddr, Ipv4Addr};
 
 // TCP会话配置结构体
@@ -27,11 +29,11 @@ impl TcpSessionConfig {
         Self {
             src_ip_range: IpRange::new_v4(
                 Ipv4Addr::new(10, 10, 1, 100),
-                Ipv4Addr::new(10, 10, 1, 100)
+                Ipv4Addr::new(10, 10, 1, 100),
             ),
             dst_ip_range: IpRange::new_v4(
                 Ipv4Addr::new(192, 168, 1, 100),
-                Ipv4Addr::new(192, 168, 1, 100)
+                Ipv4Addr::new(192, 168, 1, 100),
             ),
             src_port_range: PortRange::new(30000, 40000),
             dst_port_range: PortRange::new(80, 80),
@@ -92,8 +94,11 @@ impl TcpSessionConfig {
             let dst_port = self.dst_port_range.random_port();
 
             let session = factory.create_session(
-                src_ip, dst_ip, src_port, dst_port,
-                self.application_flow.clone()
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                self.application_flow.clone(),
             );
             sessions.push(session);
         }
@@ -102,7 +107,11 @@ impl TcpSessionConfig {
     }
 
     // 使用自定义MAC地址生成会话
-    pub fn generate_sessions_with_macs(&self, src_mac: [u8; 6], dst_mac: [u8; 6]) -> Vec<TcpSession> {
+    pub fn generate_sessions_with_macs(
+        &self,
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+    ) -> Vec<TcpSession> {
         let factory = SessionFactory::with_macs(src_mac, dst_mac);
         let mut sessions = Vec::new();
 
@@ -113,8 +122,11 @@ impl TcpSessionConfig {
             let dst_port = self.dst_port_range.random_port();
 
             let session = factory.create_session(
-                src_ip, dst_ip, src_port, dst_port,
-                self.application_flow.clone()
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                self.application_flow.clone(),
             );
             sessions.push(session);
         }
@@ -123,8 +135,13 @@ impl TcpSessionConfig {
     }
 
     // 使用建造者模式创建单个会话
-    pub fn build_session(&self, src_ip: IpAddr, dst_ip: IpAddr,
-                        src_port: u16, dst_port: u16) -> Result<TcpSession, BuildError> {
+    pub fn build_session(
+        &self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Result<TcpSession, BuildError> {
         let connection = NetworkConnection {
             src_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
             dst_mac: [0xe2, 0xc9, 0xfc, 0xf5, 0x9e, 0x3c],
@@ -155,11 +172,11 @@ impl TcpSessionConfig {
         Self::new()
             .with_src_ip_range(IpRange::new_v4(
                 Ipv4Addr::new(0, 0, 0, 0),
-                Ipv4Addr::new(255, 255, 255, 255)
+                Ipv4Addr::new(255, 255, 255, 255),
             ))
             .with_dst_ip_range(IpRange::new_v4(
                 Ipv4Addr::new(0, 0, 0, 0),
-                Ipv4Addr::new(255, 255, 255, 255)
+                Ipv4Addr::new(255, 255, 255, 255),
             ))
             .with_src_port_range(PortRange::new(1, 65535))
             .with_dst_port_range(PortRange::new(1, 65535))

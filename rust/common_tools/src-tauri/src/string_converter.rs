@@ -31,8 +31,10 @@ impl StringConverter {
     /// assert_eq!(result, "4\\u0000\\u0000\\u0000\\n5.0.54\\u0000");
     /// ```
     pub fn octal_to_unicode(&mut self, input: &str) -> String {
-        // 检查缓存
-        if let Some(cached) = self.cache.get(input) {
+        // 检查缓存（方向前缀避免与反向转换的缓存键冲突：
+        // 旧实现用 "reverse_"+input 做反向键，输入恰好以 reverse_ 开头时会串值）
+        let cache_key = format!("octal:{input}");
+        if let Some(cached) = self.cache.get(&cache_key) {
             return cached.clone();
         }
 
@@ -74,7 +76,7 @@ impl StringConverter {
         }
 
         // 缓存结果
-        self.cache.insert(input.to_string(), result.clone());
+        self.cache.insert(cache_key, result.clone());
         result
     }
 
@@ -94,8 +96,9 @@ impl StringConverter {
     /// assert_eq!(result, "4\\000\\000\\000\\n5.0.54\\000");
     /// ```
     pub fn unicode_to_octal(&mut self, input: &str) -> String {
-        // 检查缓存
-        if let Some(cached) = self.cache.get(&format!("reverse_{}", input)) {
+        // 检查缓存（方向前缀避免与正向转换的缓存键冲突）
+        let cache_key = format!("unicode:{input}");
+        if let Some(cached) = self.cache.get(&cache_key) {
             return cached.clone();
         }
 
@@ -108,27 +111,19 @@ impl StringConverter {
                 if let Some('u') = chars.peek() {
                     chars.next(); // 消费 'u'
 
-                    // 收集后续的十六进制数字（最多4位）
+                    // \uXXXX 只取 4 位十六进制；多出来的字符是普通文本，不能吞掉。
+                    // 例：\u0000abc 必须得到 \000abc，而不是把 0000ab 当数值。
                     let mut hex_digits = String::new();
-                    let mut digit_count = 0;
-
                     while let Some(&next_ch) = chars.peek() {
-                        if (next_ch.is_ascii_hexdigit() || next_ch == 'x') && digit_count < 6 {
-                            // 跳过可能的前缀 'x'
-                            if next_ch == 'x' && hex_digits.is_empty() {
-                                chars.next();
-                                continue;
-                            }
+                        if next_ch.is_ascii_hexdigit() && hex_digits.len() < 4 {
                             hex_digits.push(chars.next().unwrap());
-                            digit_count += 1;
                         } else {
                             break;
                         }
                     }
 
-                    // 如果收集到了4位十六进制数字，进行转换
-                    if hex_digits.len() >= 4 {
-                        // 尝试解析为十六进制数
+                    // 恰好 4 位十六进制才进行转换
+                    if hex_digits.len() == 4 {
                         if let Ok(unicode_value) = u32::from_str_radix(&hex_digits, 16) {
                             if unicode_value <= 0xFF {
                                 // 对于 0-255 范围内的值，转换为八进制格式
@@ -136,16 +131,15 @@ impl StringConverter {
                                 result.push('\\');
                                 result.push_str(&octal_value);
                                 continue;
-                            } else {
-                                // 对于大于255的值，保持原格式
-                                result.push_str("\\u");
-                                result.push_str(&hex_digits);
-                                continue;
                             }
+                            // 对于大于255的值，保持原格式
+                            result.push_str("\\u");
+                            result.push_str(&hex_digits);
+                            continue;
                         }
                     }
 
-                    // 如果解析失败，恢复原始格式
+                    // 位数不足 / 解析失败，恢复原始格式
                     result.push_str("\\u");
                     result.push_str(&hex_digits);
                 } else {
@@ -157,7 +151,7 @@ impl StringConverter {
         }
 
         // 缓存结果
-        self.cache.insert(format!("reverse_{}", input), result.clone());
+        self.cache.insert(cache_key, result.clone());
         result
     }
 
@@ -172,28 +166,71 @@ impl StringConverter {
         // 检测输入格式
         if input.contains("\\u") {
             Ok(self.unicode_to_octal(input))
-        } else if input.contains("\\000") || input.contains("\\001") || input.contains("\\002") ||
-                  input.contains("\\003") || input.contains("\\004") || input.contains("\\005") ||
-                  input.contains("\\006") || input.contains("\\007") || input.contains("\\010") ||
-                  input.contains("\\011") || input.contains("\\012") || input.contains("\\013") ||
-                  input.contains("\\014") || input.contains("\\015") || input.contains("\\016") ||
-                  input.contains("\\017") || input.contains("\\020") || input.contains("\\021") ||
-                  input.contains("\\022") || input.contains("\\023") || input.contains("\\024") ||
-                  input.contains("\\025") || input.contains("\\026") || input.contains("\\027") ||
-                  input.contains("\\030") || input.contains("\\031") || input.contains("\\032") ||
-                  input.contains("\\033") || input.contains("\\034") || input.contains("\\035") ||
-                  input.contains("\\036") || input.contains("\\037") || input.contains("\\040") ||
-                  input.contains("\\041") || input.contains("\\042") || input.contains("\\043") ||
-                  input.contains("\\044") || input.contains("\\045") || input.contains("\\046") ||
-                  input.contains("\\047") || input.contains("\\050") || input.contains("\\051") ||
-                  input.contains("\\052") || input.contains("\\053") || input.contains("\\054") ||
-                  input.contains("\\055") || input.contains("\\056") || input.contains("\\057") ||
-                  input.contains("\\060") || input.contains("\\061") || input.contains("\\062") ||
-                  input.contains("\\063") || input.contains("\\064") || input.contains("\\065") ||
-                  input.contains("\\066") || input.contains("\\067") || input.contains("\\070") ||
-                  input.contains("\\071") || input.contains("\\072") || input.contains("\\073") ||
-                  input.contains("\\074") || input.contains("\\075") || input.contains("\\076") ||
-                  input.contains("\\077") {
+        } else if input.contains("\\000")
+            || input.contains("\\001")
+            || input.contains("\\002")
+            || input.contains("\\003")
+            || input.contains("\\004")
+            || input.contains("\\005")
+            || input.contains("\\006")
+            || input.contains("\\007")
+            || input.contains("\\010")
+            || input.contains("\\011")
+            || input.contains("\\012")
+            || input.contains("\\013")
+            || input.contains("\\014")
+            || input.contains("\\015")
+            || input.contains("\\016")
+            || input.contains("\\017")
+            || input.contains("\\020")
+            || input.contains("\\021")
+            || input.contains("\\022")
+            || input.contains("\\023")
+            || input.contains("\\024")
+            || input.contains("\\025")
+            || input.contains("\\026")
+            || input.contains("\\027")
+            || input.contains("\\030")
+            || input.contains("\\031")
+            || input.contains("\\032")
+            || input.contains("\\033")
+            || input.contains("\\034")
+            || input.contains("\\035")
+            || input.contains("\\036")
+            || input.contains("\\037")
+            || input.contains("\\040")
+            || input.contains("\\041")
+            || input.contains("\\042")
+            || input.contains("\\043")
+            || input.contains("\\044")
+            || input.contains("\\045")
+            || input.contains("\\046")
+            || input.contains("\\047")
+            || input.contains("\\050")
+            || input.contains("\\051")
+            || input.contains("\\052")
+            || input.contains("\\053")
+            || input.contains("\\054")
+            || input.contains("\\055")
+            || input.contains("\\056")
+            || input.contains("\\057")
+            || input.contains("\\060")
+            || input.contains("\\061")
+            || input.contains("\\062")
+            || input.contains("\\063")
+            || input.contains("\\064")
+            || input.contains("\\065")
+            || input.contains("\\066")
+            || input.contains("\\067")
+            || input.contains("\\070")
+            || input.contains("\\071")
+            || input.contains("\\072")
+            || input.contains("\\073")
+            || input.contains("\\074")
+            || input.contains("\\075")
+            || input.contains("\\076")
+            || input.contains("\\077")
+        {
             Ok(self.octal_to_unicode(input))
         } else {
             Err("无法检测到有效的转换格式".to_string())
@@ -246,22 +283,18 @@ pub struct StringConvertResponse {
 }
 
 /// 处理字符串转换请求
-pub fn process_string_conversion(request: StringConvertRequest) -> Result<StringConvertResponse, String> {
+pub fn process_string_conversion(
+    request: StringConvertRequest,
+) -> Result<StringConvertResponse, String> {
     let mut converter = StringConverter::new();
     let original_length = request.input.len();
 
     let (result, auto_detected) = match request.conversion_type.as_str() {
-        "octal_to_unicode" => {
-            (converter.octal_to_unicode(&request.input), false)
-        },
-        "unicode_to_octal" => {
-            (converter.unicode_to_octal(&request.input), false)
-        },
-        "auto" => {
-            match converter.auto_convert(&request.input) {
-                Ok(converted) => (converted, true),
-                Err(e) => return Err(e),
-            }
+        "octal_to_unicode" => (converter.octal_to_unicode(&request.input), false),
+        "unicode_to_octal" => (converter.unicode_to_octal(&request.input), false),
+        "auto" => match converter.auto_convert(&request.input) {
+            Ok(converted) => (converted, true),
+            Err(e) => return Err(e),
         },
         _ => return Err("无效的转换类型".to_string()),
     };
@@ -387,5 +420,35 @@ mod tests {
         // 清空缓存
         converter.clear_cache();
         assert_eq!(converter.cache_size(), 0);
+    }
+
+    #[test]
+    fn unicode_to_octal_only_consumes_four_hex_digits() {
+        let mut converter = StringConverter::new();
+
+        // \u0000abc 后面的 abc 是普通文本，不能被吞进十六进制数字里
+        assert_eq!(converter.unicode_to_octal("\\u0000abc"), "\\000abc");
+        assert_eq!(converter.unicode_to_octal("x\\u0000abc"), "x\\000abc");
+        assert_eq!(converter.unicode_to_octal("\\u00a2!"), "\\242!");
+
+        // > 0xFF 的四位值原样保留；不足 4 位也原样保留
+        assert_eq!(converter.unicode_to_octal("\\u4e2d"), "\\u4e2d");
+        assert_eq!(converter.unicode_to_octal("\\u12"), "\\u12");
+        assert_eq!(converter.unicode_to_octal("\\uZZZZ"), "\\uZZZZ");
+    }
+
+    #[test]
+    fn cache_keys_do_not_collide_between_directions() {
+        let mut converter = StringConverter::new();
+        // 反向转换往缓存里写入 "unicode:\u0000" → "\000"
+        assert_eq!(converter.unicode_to_octal("\\u0000"), "\\000");
+        // 正向转换的输入恰好是旧实现的反向缓存键（"reverse_" + "\u0000"），
+        // 旧实现会串用缓存返回 "\000"；现在应原样返回（没有八进制转义可转）
+        let out = converter.octal_to_unicode("reverse_\\u0000");
+        assert_eq!(out, "reverse_\\u0000");
+
+        // 反向转换同理不能被正向缓存串值
+        assert_eq!(converter.octal_to_unicode("\\000"), "\\u0000");
+        assert_eq!(converter.unicode_to_octal("octal:\\000"), "octal:\\000");
     }
 }

@@ -1,14 +1,14 @@
 // TCP包构造
 
+use pnet_base::MacAddr;
 use pnet_packet::ethernet::{EtherTypes, MutableEthernetPacket};
 use pnet_packet::ip::IpNextHeaderProtocols;
+use pnet_packet::ipv4;
 use pnet_packet::ipv4::MutableIpv4Packet;
 use pnet_packet::ipv6::MutableIpv6Packet;
+use pnet_packet::tcp;
 use pnet_packet::tcp::MutableTcpPacket;
 use pnet_packet::MutablePacket;
-use pnet_base::MacAddr;
-use pnet_packet::tcp;
-use pnet_packet::ipv4;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// TCP包构建参数
@@ -202,7 +202,11 @@ pub fn build_tcp_packet_with_data(params: TcpPacketWithDataParams) -> Vec<u8> {
 }
 
 /// IPv4 带数据的 TCP 数据包构建
-fn build_tcp_ipv4_packet_with_data(params: &TcpPacketWithDataParams, src_ip: Ipv4Addr, dst_ip: Ipv4Addr) -> Vec<u8> {
+fn build_tcp_ipv4_packet_with_data(
+    params: &TcpPacketWithDataParams,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> Vec<u8> {
     let mut tcp_buf = vec![0u8; 20 + params.data.len()];
     let mut tcp_header = MutableTcpPacket::new(&mut tcp_buf).unwrap();
     tcp_header.set_source(params.src_port);
@@ -245,7 +249,11 @@ fn build_tcp_ipv4_packet_with_data(params: &TcpPacketWithDataParams, src_ip: Ipv
 }
 
 /// IPv6 带数据的 TCP 数据包构建
-fn build_tcp_ipv6_packet_with_data(params: &TcpPacketWithDataParams, src_ip: Ipv6Addr, dst_ip: Ipv6Addr) -> Vec<u8> {
+fn build_tcp_ipv6_packet_with_data(
+    params: &TcpPacketWithDataParams,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+) -> Vec<u8> {
     let mut tcp_buf = vec![0u8; 20 + params.data.len()];
     let mut tcp_header = MutableTcpPacket::new(&mut tcp_buf).unwrap();
     tcp_header.set_source(params.src_port);

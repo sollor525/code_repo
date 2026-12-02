@@ -87,6 +87,22 @@ CT_PORT=3031 ./target/debug/common_tools   # runs the embedded server headless
 # then open http://127.0.0.1:3031
 ```
 
+## License window (compile-time)
+
+By default the binary is valid for **6 calendar months after its compile time**. The build
+script stores the compile instant as `CT_BUILD_EPOCH` (honors `SOURCE_DATE_EPOCH`).
+
+```powershell
+# optional: override validity (months, 1..=120)
+$env:CT_LICENSE_MONTHS = '12'
+# optional: reproducible/back-dated build
+$env:SOURCE_DATE_EPOCH = '1767225600'
+cargo build --release
+```
+
+After expiry (or a detected clock rollback) every route returns the deactivation page. For
+deterministic release dates, always set `SOURCE_DATE_EPOCH` in CI.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |

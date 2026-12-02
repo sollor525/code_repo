@@ -81,7 +81,8 @@ impl HttpResponse {
         let mut response = String::new();
 
         // 状态行
-        response.push_str(&format!("{} {} {}\r\n",
+        response.push_str(&format!(
+            "{} {} {}\r\n",
             self.version.as_str(),
             self.status_code.code(),
             self.status_code.reason_phrase()
@@ -96,9 +97,11 @@ impl HttpResponse {
             headers.insert("Content-Length".to_string(), body.len().to_string());
         }
 
-        // 头部
-        for (key, value) in &headers {
-            response.push_str(&format!("{}: {}\r\n", key, value));
+        // 头部：按 key 排序，保证同一响应在不同进程（HashMap 随机种子）下字节一致。
+        let mut keys: Vec<&String> = headers.keys().collect();
+        keys.sort();
+        for key in keys {
+            response.push_str(&format!("{}: {}\r\n", key, headers[key]));
         }
 
         // 空行

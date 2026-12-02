@@ -1,7 +1,7 @@
 // 会话建造者
 
-use crate::core::{NetworkConnection, ApplicationFlowType, BuildError, session::TcpSession};
 use crate::core::session::TcpMode;
+use crate::core::{session::TcpSession, ApplicationFlowType, BuildError, NetworkConnection};
 use rand::Rng;
 
 // 会话建造者
@@ -46,10 +46,7 @@ impl SessionBuilder {
             rng.gen_range(1000000..2000000)
         });
 
-        Ok(TcpSession {
-            connection,
-            isn,
-        })
+        Ok(TcpSession { connection, isn })
     }
 }
 

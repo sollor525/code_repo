@@ -3,9 +3,9 @@
 本项目现为 **Tauri 桌面应用**。主要交付物是一个 Windows 桌面程序；同时保留了一个
 不依赖 WebView 的**服务模式**，可用于无界面/服务器部署。本文覆盖两种场景的分发方式。
 
-> 工具集：网络转换、报文分析、**PCAP 流量生成**、正则匹配、MD5、字符串转换。其中
-> 「PCAP 生成」在内存中合成报文（纯 Rust，**不依赖 libpcap / npcap**），不引入任何新的
-> 运行期依赖——分发与运行方式与其余工具完全一致。
+> 工具集：网络转换、报文分析、PCAP 生成、PCAP 修改、PCAP 流分析（含 NPatch 验证）、
+> 正则、MD5、字符串转换、CRON、Base64、JSON、文档转换。PCAP 生成/分析均为纯 Rust，
+> **不依赖 libpcap / npcap**；分发与运行方式与其余工具完全一致。
 
 - [一、桌面版分发（Windows）](#一桌面版分发windows)
 - [二、无界面服务模式部署](#二无界面服务模式部署)
@@ -26,7 +26,8 @@
 | NSIS 安装包 | `src-tauri\target\release\bundle\nsis\Development Assistance Tool_0.1.0_x64-setup.exe` | 标准安装流程，写入开始菜单/卸载项 |
 
 应用名（窗口标题/开始菜单）为 **开发辅助工具 / Development Assistance Tool**，应用标识为
-`com.bytebench.commontools`。
+`com.bytebench.commontools`。默认自编译日期起 6 个日历月有效（`CT_LICENSE_MONTHS` 可改，
+`SOURCE_DATE_EPOCH` 可回溯构建日期）；到期或检测到系统时间回拨后所有路由返回停用页。
 
 ### 运行依赖
 
@@ -69,8 +70,12 @@ cargo build --release --no-default-features        # 产物：target/release/com
 CT_PORT=8080 ./target/release/common_tools         # 端口取自 CT_PORT，未设置则自动分配
 ```
 
-- 监听地址固定为 **`127.0.0.1`**（仅本机）。`CT_PORT` 控制端口。
+- 默认监听地址为 **`127.0.0.1`**（仅本机）；需要对外时设置 `CT_BIND=0.0.0.0` 或加反向代理。
+  `CT_PORT` 控制端口。
 - 二进制可放在任意目录运行，无需 `static/`。
+- 页面首次加载会拿到随机 `HttpOnly` 会话 Cookie；API 还校验 Host/Origin，因此
+  **直接反向代理到公网时必须在服务进程环境中设置 `CT_ALLOW_REMOTE=1`**，否则浏览器
+  请求会因 Host 非本机被 403 拒绝。
 
 ### 对外暴露
 
@@ -89,8 +94,11 @@ server {
 }
 ```
 
-如确需直接对外监听 `0.0.0.0`，请在 `src-tauri/src/main.rs` 的服务模式入口中调整
-`TcpListener::bind` 的地址（当前硬编码为 `127.0.0.1`）。
+并在 systemd/容器环境中设置 `CT_ALLOW_REMOTE=1`（建议加 `CT_ALLOWED_HOSTS=your-domain.com`
+限定 Host）。反代需正确传递 `Host` 与 `Origin`，不要缓存 `/api/*` 响应或页面 Cookie。
+
+如确需直接对外监听 `0.0.0.0`，设置 `CT_BIND=0.0.0.0`（服务模式入口支持该环境变量），并设置
+`CT_ALLOW_REMOTE=1`；也可继续只绑定回环地址并由反向代理转发。
 
 ### systemd 守护
 
@@ -125,9 +133,9 @@ sudo systemctl enable --now bytebench
 > 位于仓库根目录并从磁盘读取 `static/`，这些前提均已不再成立。
 
 如需容器化服务模式，工程现位于 `src-tauri/`，构建需加 `--no-default-features`，且无需
-再拷贝 `static/`（资源已内嵌）。构建上下文需同时包含同级的 **`genpcap/`** 子 crate（PCAP
-生成核心，`src-tauri` 的本地 path 依赖）；它是纯 Rust（pnet_packet / pnet_base / rand），
-**不需要任何系统库**（如 libpcap）。最小 Dockerfile 示例：
+再拷贝 `static/`（资源已内嵌）。构建上下文必须同时包含同级的 **`genpcap/`** 和
+**`pcapflow/`** 两个本地 path 依赖；二者均为纯 Rust，**不需要任何系统库**
+（如 libpcap）。最小 Dockerfile 示例：
 
 ```dockerfile
 FROM rust:1-bookworm AS build
@@ -137,11 +145,14 @@ RUN cd src-tauri && cargo build --release --no-default-features
 FROM debian:bookworm-slim
 COPY --from=build /app/src-tauri/target/release/common_tools /usr/local/bin/
 ENV CT_PORT=8080
+ENV CT_BIND=0.0.0.0
+ENV CT_ALLOW_REMOTE=1
 EXPOSE 8080
 CMD ["common_tools"]
 ```
 
-> 注意：服务监听 `127.0.0.1`，容器内对外暴露时仍需将其改为 `0.0.0.0` 或加反代。
+> 注意：服务默认监听 `127.0.0.1`，容器示例通过 `CT_BIND=0.0.0.0` 对外；仍建议在前面加反向代理。
+> 容器外访问时还需正确传递 Host/Origin（或按需设置 `CT_ALLOW_REMOTE=1`）。
 
 ---
 
@@ -152,5 +163,5 @@ CMD ["common_tools"]
 | 双击 exe 无窗口/闪退 | 确认已安装 WebView2 运行时；用 `cargo build` 的调试版可见控制台日志 |
 | Windows 提示「无法验证发布者」 | 未签名所致，见 [代码签名](#代码签名可选建议用于对外分发) |
 | 交叉编译 Windows 失败 | Tauri 不支持从 Linux/macOS 交叉编译 Windows，请在 Windows 上构建 |
-| 服务模式外网访问不到 | 默认仅监听 `127.0.0.1`，需反向代理或改绑定地址 |
+| 服务模式外网访问不到 | 默认仅监听 `127.0.0.1`，需设置 `CT_BIND=0.0.0.0`、反向代理或改绑定地址 |
 | 端口被占用（服务模式） | 改用其他 `CT_PORT`，或不设置该变量以自动分配空闲端口 |

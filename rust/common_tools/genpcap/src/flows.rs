@@ -27,7 +27,13 @@ fn mss_for(session: &TcpSession, mtu: usize) -> usize {
     mtu.saturating_sub(ip_hdr + 20).max(1)
 }
 
-fn conv(session: &TcpSession, src_port: u16, dst_port: u16, salt: u32, opts: &GenOptions) -> TcpConversation {
+fn conv(
+    session: &TcpSession,
+    src_port: u16,
+    dst_port: u16,
+    salt: u32,
+    opts: &GenOptions,
+) -> TcpConversation {
     let c = &session.connection;
     let mut tc = TcpConversation::new(
         c.src_mac,
@@ -37,7 +43,10 @@ fn conv(session: &TcpSession, src_port: u16, dst_port: u16, salt: u32, opts: &Ge
         src_port,
         dst_port,
         session.isn.wrapping_add(salt),
-        session.isn.wrapping_add(SERVER_ISN_OFFSET).wrapping_add(salt),
+        session
+            .isn
+            .wrapping_add(SERVER_ISN_OFFSET)
+            .wrapping_add(salt),
     );
     tc.set_mss(mss_for(session, opts.mtu));
     tc
@@ -59,21 +68,31 @@ fn normalize_crlf(s: &str) -> String {
 pub fn tcp_mode(session: &TcpSession, mode: TcpMode, opts: &GenOptions) -> Vec<Vec<u8>> {
     let c = &session.connection;
     let mut tc = conv(session, c.src_port, c.dst_port, 0, opts);
-    let data = if opts.payload_size > 0 { Some(filler(opts.payload_size)) } else { None };
+    let data = if opts.payload_size > 0 {
+        Some(filler(opts.payload_size))
+    } else {
+        None
+    };
     match mode {
         TcpMode::SynOnly => tc.syn_only(),
         TcpMode::Handshake => {
             tc.handshake();
-            if let Some(d) = &data { tc.client_data(d); }
+            if let Some(d) = &data {
+                tc.client_data(d);
+            }
         }
         TcpMode::HandshakeClose => {
             tc.handshake();
-            if let Some(d) = &data { tc.client_data(d); }
+            if let Some(d) = &data {
+                tc.client_data(d);
+            }
             tc.close_graceful();
         }
         TcpMode::HandshakeReset => {
             tc.handshake();
-            if let Some(d) = &data { tc.client_data(d); }
+            if let Some(d) = &data {
+                tc.client_data(d);
+            }
             tc.reset();
         }
     }
@@ -105,11 +124,15 @@ pub fn http(session: &TcpSession, cfg: &HttpConfig, opts: &GenOptions) -> Vec<Ve
     let mut tc = conv(session, c.src_port, c.dst_port, 0, opts);
     tc.handshake();
 
-    let custom_resp = cfg.response_content.as_ref().map(|r| normalize_crlf(r).into_bytes());
+    let custom_resp = cfg
+        .response_content
+        .as_ref()
+        .map(|r| normalize_crlf(r).into_bytes());
 
     if let Some(req) = cfg.request_content.as_ref() {
         tc.client_data(normalize_crlf(req).as_bytes());
-        let resp = custom_resp.unwrap_or_else(|| default_http_response("{\"ok\":true}", opts.payload_size));
+        let resp = custom_resp
+            .unwrap_or_else(|| default_http_response("{\"ok\":true}", opts.payload_size));
         tc.server_data(&resp);
     } else {
         let uris = if cfg.uris.is_empty() {
@@ -124,9 +147,12 @@ pub fn http(session: &TcpSession, cfg: &HttpConfig, opts: &GenOptions) -> Vec<Ve
                 uri, cfg.host
             );
             tc.client_data(req.as_bytes());
-            let resp = custom_resp
-                .clone()
-                .unwrap_or_else(|| default_http_response(&format!("{{\"uri\":\"{}\",\"ok\":true}}", uri), opts.payload_size));
+            let resp = custom_resp.clone().unwrap_or_else(|| {
+                default_http_response(
+                    &format!("{{\"uri\":\"{}\",\"ok\":true}}", uri),
+                    opts.payload_size,
+                )
+            });
             tc.server_data(&resp);
         }
     }
@@ -148,9 +174,15 @@ pub fn icmp(session: &TcpSession, cfg: &IcmpConfig, opts: &GenOptions) -> Vec<Ve
     };
     let n = cfg.count.max(1);
     let mut out = Vec::new();
-    for seq in 0..n as u16 {
-        out.extend(l4::build_icmp_echo(c.src_mac, c.dst_mac, c.src_ip, c.dst_ip, 0x1234, seq, &payload, true, opts.mtu));
-        out.extend(l4::build_icmp_echo(c.dst_mac, c.src_mac, c.dst_ip, c.src_ip, 0x1234, seq, &payload, false, opts.mtu));
+    // count 用 u32 循环（u16 循环在 count>65535 时会回绕），序列号字段仍是 u16，按需截断
+    for seq in 0..n {
+        let seq16 = seq as u16;
+        out.extend(l4::build_icmp_echo(
+            c.src_mac, c.dst_mac, c.src_ip, c.dst_ip, 0x1234, seq16, &payload, true, opts.mtu,
+        ));
+        out.extend(l4::build_icmp_echo(
+            c.dst_mac, c.src_mac, c.dst_ip, c.src_ip, 0x1234, seq16, &payload, false, opts.mtu,
+        ));
     }
     out
 }
@@ -165,11 +197,19 @@ pub fn udp(session: &TcpSession, cfg: &UdpConfig, opts: &GenOptions) -> Vec<Vec<
         b"ByteBench UDP payload".to_vec()
     };
     let mut out = Vec::new();
-    out.extend(l4::build_udp(c.src_mac, c.dst_mac, c.src_ip, c.dst_ip, c.src_port, c.dst_port, &payload, opts.mtu));
+    out.extend(l4::build_udp(
+        c.src_mac, c.dst_mac, c.src_ip, c.dst_ip, c.src_port, c.dst_port, &payload, opts.mtu,
+    ));
     if cfg.with_response {
         out.extend(l4::build_udp(
-            c.dst_mac, c.src_mac, c.dst_ip, c.src_ip, c.dst_port, c.src_port,
-            b"ByteBench UDP response", opts.mtu,
+            c.dst_mac,
+            c.src_mac,
+            c.dst_ip,
+            c.src_ip,
+            c.dst_port,
+            c.src_port,
+            b"ByteBench UDP response",
+            opts.mtu,
         ));
     }
     out
@@ -183,7 +223,15 @@ fn host_port_tuple(ip: IpAddr, port: u16) -> String {
         IpAddr::V4(a) => a.octets(),
         IpAddr::V6(_) => [127, 0, 0, 1],
     };
-    format!("{},{},{},{},{},{}", o[0], o[1], o[2], o[3], port >> 8, port & 0xff)
+    format!(
+        "{},{},{},{},{},{}",
+        o[0],
+        o[1],
+        o[2],
+        o[3],
+        port >> 8,
+        port & 0xff
+    )
 }
 
 pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8>> {
@@ -201,6 +249,12 @@ pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8
     ctrl.server_data(b"200 Switching to Binary mode.\r\n");
 
     let data_port: u16 = 50_000;
+    // 数据连接使用客户端源端口 +1；65535 时回退到 65534，避免回绕成非法端口 0
+    let data_client_port = if c.src_port == u16::MAX {
+        u16::MAX - 1
+    } else {
+        c.src_port + 1
+    };
     let file_payload = if opts.payload_size > 0 {
         filler(opts.payload_size)
     } else {
@@ -211,7 +265,10 @@ pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8
     match mode {
         FtpMode::Passive => {
             ctrl.client_data(b"PASV\r\n");
-            let line = format!("227 Entering Passive Mode ({}).\r\n", host_port_tuple(c.dst_ip, data_port));
+            let line = format!(
+                "227 Entering Passive Mode ({}).\r\n",
+                host_port_tuple(c.dst_ip, data_port)
+            );
             ctrl.server_data(line.as_bytes());
             ctrl.client_data(b"RETR demo.txt\r\n");
             ctrl.server_data(b"150 Opening BINARY mode data connection for demo.txt.\r\n");
@@ -219,10 +276,17 @@ pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8
 
             // 数据连接：客户端 -> 服务器被动端口
             let mut dc = TcpConversation::new(
-                c.src_mac, c.dst_mac, c.src_ip, c.dst_ip,
-                c.src_port.wrapping_add(1), data_port,
+                c.src_mac,
+                c.dst_mac,
+                c.src_ip,
+                c.dst_ip,
+                data_client_port,
+                data_port,
                 session.isn.wrapping_add(0x100),
-                session.isn.wrapping_add(SERVER_ISN_OFFSET).wrapping_add(0x100),
+                session
+                    .isn
+                    .wrapping_add(SERVER_ISN_OFFSET)
+                    .wrapping_add(0x100),
             );
             dc.set_mss(mss);
             dc.handshake();
@@ -242,9 +306,16 @@ pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8
 
             // 数据连接：服务器(20) 主动连客户端(data_port)，故服务器为发起方
             let mut dc = TcpConversation::new(
-                c.dst_mac, c.src_mac, c.dst_ip, c.src_ip,
-                20, data_port,
-                session.isn.wrapping_add(SERVER_ISN_OFFSET).wrapping_add(0x200),
+                c.dst_mac,
+                c.src_mac,
+                c.dst_ip,
+                c.src_ip,
+                20,
+                data_port,
+                session
+                    .isn
+                    .wrapping_add(SERVER_ISN_OFFSET)
+                    .wrapping_add(0x200),
                 session.isn.wrapping_add(0x200),
             );
             dc.set_mss(mss);
@@ -269,8 +340,8 @@ pub fn ftp(session: &TcpSession, mode: FtpMode, opts: &GenOptions) -> Vec<Vec<u8
 /// 构造一个代表性的 SSH KEXINIT 二进制包（含真实算法名列表）。
 fn ssh_kexinit() -> Vec<u8> {
     let cookie: [u8; 16] = [
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00,
     ];
     let name_lists = [
         "curve25519-sha256",
@@ -447,7 +518,10 @@ mod tests {
     fn ethertype(frame: &[u8]) -> u16 {
         u16::from_be_bytes([frame[12], frame[13]])
     }
-    const DEF: GenOptions = GenOptions { mtu: 1500, payload_size: 0 };
+    const DEF: GenOptions = GenOptions {
+        mtu: 1500,
+        payload_size: 0,
+    };
 
     #[test]
     fn tcp_mode_packet_counts_and_flags() {
@@ -477,7 +551,14 @@ mod tests {
         assert_eq!(ethertype(&ic[0]), 0x0800);
         assert_eq!(ic[0][34], 8); // ICMP echo request
 
-        let u = udp(&sess(), &UdpConfig { payload: vec![], with_response: true }, &DEF);
+        let u = udp(
+            &sess(),
+            &UdpConfig {
+                payload: vec![],
+                with_response: true,
+            },
+            &DEF,
+        );
         assert_eq!(u.len(), 2);
         assert_eq!(u[0][23], 17); // IPv4 proto = UDP
 
@@ -485,7 +566,14 @@ mod tests {
         let ic6 = icmp(&sess_v6(), &IcmpConfig { count: 1 }, &DEF);
         assert_eq!(ethertype(&ic6[0]), 0x86dd);
         assert_eq!(ic6[0][54], 128); // ICMPv6 echo request（eth14 + ipv6 40 = 54）
-        let u6 = udp(&sess_v6(), &UdpConfig { payload: vec![1, 2, 3], with_response: false }, &DEF);
+        let u6 = udp(
+            &sess_v6(),
+            &UdpConfig {
+                payload: vec![1, 2, 3],
+                with_response: false,
+            },
+            &DEF,
+        );
         assert_eq!(ethertype(&u6[0]), 0x86dd);
         assert_eq!(u6[0][20], 17); // IPv6 next header = UDP（eth14 + 6）
     }
@@ -493,13 +581,23 @@ mod tests {
     #[test]
     fn tcp_segmentation_and_ip_fragmentation() {
         // MTU 触发 TCP 分段：1000B 数据，MSS=600-40=... 取小 MTU 让其分段
-        let opts = GenOptions { mtu: 200, payload_size: 1000 };
+        let opts = GenOptions {
+            mtu: 200,
+            payload_size: 1000,
+        };
         let pk = tcp_mode(&sess(), TcpMode::Handshake, &opts);
         // 握手 3 + 多个数据段 + 1 个 ACK
         assert!(pk.len() > 3 + 2, "应产生多个 TCP 段, got {}", pk.len());
 
         // IP 分片：UDP 1000B 载荷，MTU 200 → 多个 IPv4 分片
-        let frags = udp(&sess(), &UdpConfig { payload: filler(1000), with_response: false }, &opts);
+        let frags = udp(
+            &sess(),
+            &UdpConfig {
+                payload: filler(1000),
+                with_response: false,
+            },
+            &opts,
+        );
         assert!(frags.len() > 1, "应产生多个 IP 分片, got {}", frags.len());
     }
 
@@ -509,12 +607,80 @@ mod tests {
         assert!(!mysql(&sess(), &DEF).is_empty());
         assert!(!ftp(&sess(), FtpMode::Passive, &DEF).is_empty());
         assert!(!ftp(&sess(), FtpMode::Active, &DEF).is_empty());
-        let h = http(&sess(), &HttpConfig {
-            uris: vec!["/".into()],
-            host: "x".into(),
-            request_content: None,
-            response_content: None,
-        }, &DEF);
+        let h = http(
+            &sess(),
+            &HttpConfig {
+                uris: vec!["/".into()],
+                host: "x".into(),
+                request_content: None,
+                response_content: None,
+            },
+            &DEF,
+        );
         assert_eq!(h.len(), 11);
+    }
+
+    /// 取 IPv4 TCP 帧的 (源端口, 目的端口)
+    fn tcp_ports(frame: &[u8]) -> (u16, u16) {
+        let tcp = 14 + 20;
+        (
+            u16::from_be_bytes([frame[tcp], frame[tcp + 1]]),
+            u16::from_be_bytes([frame[tcp + 2], frame[tcp + 3]]),
+        )
+    }
+
+    #[test]
+    fn ftp_data_port_does_not_wrap_to_zero() {
+        let mut s = sess();
+        s.connection.src_port = u16::MAX;
+        let packets = ftp(&s, FtpMode::Passive, &DEF);
+
+        // 控制连接源端口是 65535；数据连接应回退到 65534，不能出现非法端口 0
+        let ports: Vec<(u16, u16)> = packets.iter().map(|f| tcp_ports(f)).collect();
+        assert!(ports.iter().any(|(src, _)| *src == u16::MAX));
+        assert!(ports.iter().any(|(src, _)| *src == u16::MAX - 1));
+        assert!(
+            ports.iter().all(|(src, _)| *src != 0),
+            "数据连接源端口不应回绕成 0：{ports:?}"
+        );
+    }
+
+    #[test]
+    fn tcp_frames_respect_mtu() {
+        let opts = GenOptions {
+            mtu: 68,
+            payload_size: 500,
+        };
+        let packets = tcp_mode(&sess(), TcpMode::Handshake, &opts);
+        for (i, f) in packets.iter().enumerate() {
+            let total = u16::from_be_bytes([f[16], f[17]]) as usize;
+            assert!(total <= 68, "第 {i} 帧 IP 总长 {total} 超过 MTU 68");
+        }
+    }
+
+    #[test]
+    fn mtu_zero_still_caps_tcp_segments_to_one_ip_datagram() {
+        // mss=0（不分片）时 100KB 载荷也必须被硬上限切分，不能生成 IP 总长溢出的帧
+        let opts = GenOptions {
+            mtu: 0,
+            payload_size: 100_000,
+        };
+        let packets = tcp_mode(&sess(), TcpMode::Handshake, &opts);
+        assert!(packets.len() > 3, "100KB 载荷应切成多个 TCP 段");
+        for (i, f) in packets.iter().enumerate() {
+            let total = u16::from_be_bytes([f[16], f[17]]) as usize;
+            assert!(
+                total > 0 && total <= 65_535,
+                "第 {i} 帧 IP 总长非法：{total}"
+            );
+        }
+    }
+
+    #[test]
+    fn icmp_count_is_honoured() {
+        for count in [0u32, 1, 3] {
+            let n = icmp(&sess(), &IcmpConfig { count }, &DEF).len();
+            assert_eq!(n, count.max(1) as usize * 2);
+        }
     }
 }

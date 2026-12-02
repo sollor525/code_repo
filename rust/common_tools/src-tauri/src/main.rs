@@ -4,19 +4,21 @@
     windows_subsystem = "windows"
 )]
 
-mod network_utils;
-mod packet_analyzer;
-mod pcap_generator;
-mod pcap_editor;
-mod regex_matcher;
-mod md5_utils;
-mod string_converter;
-mod cron_utils;
 mod base64_utils;
+mod cron_utils;
+mod doc_converter;
 mod json_utils;
 mod license;
-mod web_api;
+mod md5_utils;
+mod network_utils;
+mod packet_analyzer;
+mod pcap_editor;
+mod pcap_flow;
+mod pcap_generator;
+mod regex_matcher;
 mod server;
+mod string_converter;
+mod web_api;
 
 // =========================================================================
 // 桌面模式（默认）：在后台线程启动内嵌 axum 服务，再打开指向它的 Tauri 窗口。
@@ -24,30 +26,77 @@ mod server;
 // 又获得了原生桌面外壳。
 // =========================================================================
 #[cfg(feature = "desktop")]
+fn show_fatal_dialog(message: &str) {
+    eprintln!("{message}");
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+        let text: Vec<u16> = OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let caption: Vec<u16> = OsStr::new("开发辅助工具启动失败")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // MB_OK | MB_ICONERROR
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                0x0000_0010,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
 fn main() {
     use std::sync::mpsc;
 
-    let (port_tx, port_rx) = mpsc::channel::<u16>();
+    let (port_tx, port_rx) = mpsc::channel::<Result<u16, String>>();
 
     // 后台线程：独立的 Tokio 运行时承载内嵌服务
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("无法创建 Tokio 运行时");
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = port_tx.send(Err(format!("无法创建 Tokio 运行时: {error}")));
+                return;
+            }
+        };
 
         runtime.block_on(async move {
             match tokio::net::TcpListener::bind("127.0.0.1:0").await {
                 Ok(listener) => {
-                    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let _ = port_tx.send(port);
+                    let port = match listener.local_addr() {
+                        Ok(address) => address.port(),
+                        Err(error) => {
+                            let _ = port_tx.send(Err(format!("无法获取本地端口: {error}")));
+                            return;
+                        }
+                    };
+                    let _ = port_tx.send(Ok(port));
                     if let Err(e) = axum::serve(listener, server::create_router()).await {
                         eprintln!("内嵌服务异常退出: {e}");
                     }
                 }
                 Err(e) => {
-                    eprintln!("无法绑定本地端口: {e}");
-                    let _ = port_tx.send(0);
+                    let _ = port_tx.send(Err(format!("无法绑定本地端口: {e}")));
                 }
             }
         });
@@ -65,24 +114,40 @@ fn main() {
     }
 
     // 等待服务选定端口后再加载窗口
-    let port = port_rx.recv().expect("未能获取内嵌服务端口");
+    let port = match port_rx.recv() {
+        Ok(Ok(port)) => port,
+        Ok(Err(error)) => {
+            show_fatal_dialog(&error);
+            std::process::exit(1);
+        }
+        Err(error) => {
+            show_fatal_dialog(&format!("未能获取内嵌服务端口: {error}"));
+            std::process::exit(1);
+        }
+    };
     let url = format!("http://127.0.0.1:{port}");
+    let url = match url.parse() {
+        Ok(url) => url,
+        Err(error) => {
+            show_fatal_dialog(&format!("内嵌服务 URL 无效: {error}"));
+            std::process::exit(1);
+        }
+    };
 
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .setup(move |app| {
-            tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::External(url.parse().expect("内嵌服务 URL 无效")),
-            )
-            .title("开发辅助工具")
-            .inner_size(1240.0, 840.0)
-            .min_inner_size(900.0, 600.0)
-            .build()?;
+            tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(url))
+                .title("开发辅助工具")
+                .inner_size(1240.0, 840.0)
+                .min_inner_size(900.0, 600.0)
+                .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Tauri 应用启动失败");
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        show_fatal_dialog(&format!("Tauri 应用启动失败: {error}"));
+        std::process::exit(1);
+    }
 }
 
 // =========================================================================
@@ -106,8 +171,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // 默认只监听本机；容器/明确需要对外时才设置 CT_BIND（例如 0.0.0.0）。
+    let bind_address = std::env::var("CT_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = tokio::net::TcpListener::bind((bind_address.as_str(), port)).await?;
     let bound = listener.local_addr()?;
     tracing::info!("开发辅助工具（服务模式）已启动: http://{}", bound);
 

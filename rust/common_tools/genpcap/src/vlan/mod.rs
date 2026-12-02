@@ -5,7 +5,4 @@
 pub mod packet_simple;
 
 // 重新导出公共接口
-pub use packet_simple::{
-    VlanTag, VlanConfig, parse_mac_address,
-    build_vlan_ethernet_header
-};
+pub use packet_simple::{build_vlan_ethernet_header, parse_mac_address, VlanConfig, VlanTag};

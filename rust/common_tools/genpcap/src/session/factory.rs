@@ -1,8 +1,8 @@
 // 会话工厂
 
-use crate::core::{NetworkConnection, ApplicationFlowType, session::TcpSession};
-use std::net::IpAddr;
+use crate::core::{session::TcpSession, ApplicationFlowType, NetworkConnection};
 use rand::Rng;
+use std::net::IpAddr;
 
 // 会话工厂
 #[derive(Debug, Clone)]
@@ -20,12 +20,20 @@ impl SessionFactory {
     }
 
     pub fn with_macs(src_mac: [u8; 6], dst_mac: [u8; 6]) -> Self {
-        Self { default_src_mac: src_mac, default_dst_mac: dst_mac }
+        Self {
+            default_src_mac: src_mac,
+            default_dst_mac: dst_mac,
+        }
     }
 
-    pub fn create_session(&self, src_ip: IpAddr, dst_ip: IpAddr,
-                         src_port: u16, dst_port: u16,
-                         _application_flow: ApplicationFlowType) -> TcpSession {
+    pub fn create_session(
+        &self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        _application_flow: ApplicationFlowType,
+    ) -> TcpSession {
         let connection = NetworkConnection {
             src_mac: self.default_src_mac,
             dst_mac: self.default_dst_mac,
@@ -41,10 +49,15 @@ impl SessionFactory {
         TcpSession { connection, isn }
     }
 
-    pub fn create_session_with_isn(&self, src_ip: IpAddr, dst_ip: IpAddr,
-                                 src_port: u16, dst_port: u16,
-                                 _application_flow: ApplicationFlowType,
-                                 isn: u32) -> TcpSession {
+    pub fn create_session_with_isn(
+        &self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        _application_flow: ApplicationFlowType,
+        isn: u32,
+    ) -> TcpSession {
         let connection = NetworkConnection {
             src_mac: self.default_src_mac,
             dst_mac: self.default_dst_mac,

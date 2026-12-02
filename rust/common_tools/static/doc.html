@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>文档转换 - 开发辅助工具</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⇄</text></svg>">
+    <style>
+        .doc-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+        .doc-io { flex: none; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .doc-io .form-select {
+            width: auto; min-width: 132px; padding: 7px 30px 7px 10px;
+            font-size: 0.8rem;
+        }
+        .doc-io .btn { padding: 8px 12px; font-size: 0.8rem; }
+        .doc-io .spacer { flex: 1; }
+        .doc-input { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        .doc-input textarea {
+            flex: 1; min-height: 0; resize: none; font-size: 0.82rem; line-height: 1.6;
+        }
+        .doc-tabs {
+            flex: none; display: flex; gap: 6px; flex-wrap: wrap;
+            padding-bottom: 8px; border-bottom: 1px solid var(--line);
+        }
+        .doc-tab {
+            padding: 6px 11px; border-radius: var(--r-sm);
+            border: 1px solid transparent; background: transparent;
+            color: var(--ink-dim); font-family: var(--font-display); font-weight: 600;
+            font-size: 0.78rem; letter-spacing: 0.01em; cursor: pointer;
+            transition: background .15s, color .15s, border-color .15s;
+        }
+        .doc-tab:hover { background: var(--panel-2); color: var(--ink); }
+        .doc-tab.active {
+            background: var(--signal-soft); color: var(--signal);
+            border-color: rgba(240, 178, 62, 0.32);
+        }
+        .doc-hint {
+            flex: none; min-height: 2.4em; font-size: 0.72rem; line-height: 1.55;
+            color: var(--ink-faint);
+        }
+        .doc-hint b { color: var(--cyan); font-weight: 600; }
+        .doc-output {
+            flex: 1; min-height: 0; margin: 0; overflow: auto;
+            white-space: pre-wrap; word-break: break-word;
+            font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.6;
+            background: var(--inset); border: 1px solid var(--line);
+            border-left: 3px solid var(--line-strong); border-radius: var(--r);
+            padding: 12px 14px; color: var(--ink);
+        }
+        .doc-output.ok { border-left-color: var(--ok); }
+        .doc-output.err { border-left-color: var(--err); color: #FBC6CF; }
+        .warn-box {
+            flex: none; display: none; max-height: 56px; overflow-y: auto;
+            padding-left: 9px; border-left: 2px solid var(--warn);
+            font-size: 0.72rem; line-height: 1.55; color: var(--warn);
+        }
+        .warn-box.show { display: block; }
+        .doc-actions { flex: none; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .meta-row {
+            display: flex; gap: 6px 14px; flex-wrap: wrap; flex: none;
+            font-family: var(--font-mono); font-size: 0.7rem; letter-spacing: 0.03em;
+            color: var(--ink-faint);
+        }
+        .meta-row b { color: var(--ink-dim); font-weight: 500; }
+        .meta-row .detected { color: var(--cyan); }
+        .doc-tip { font-size: 0.7rem; color: var(--ink-faint); }
+    </style>
+</head>
+<body>
+<div class="app">
+    <aside class="sidebar">
+        <a class="brand" href="/">
+            <span class="brand-mark" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 17 17" fill="none">
+                    <polyline points="1,11 4,11 5.5,5 7.5,12 9,8 11,8" stroke="#F0B23E" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+                    <polyline points="6,15 10,15 11.5,15 13,15 16,15" stroke="#4FD0E0" stroke-width="1.4" stroke-linecap="round" opacity="0.85"/>
+                </svg>
+            </span>
+            <span>开发辅助工具</span>
+        </a>
+        <nav class="side-nav">
+            <a href="/" class="side-link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>首页</span></a>
+            <a href="/network.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h16M15 4l4 4-4 4"/><path d="M23 18H7M11 22l-4-4 4-4"/></svg><span>网络转换</span></a>
+            <a href="/packet.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2l9 5v12l-9 5-9-5V7z"/><path d="M4 7l9 5 9-5M13 12v12"/></svg><span>报文分析</span></a>
+            <a href="/pcapgen.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l6 6v14H5z"/><path d="M15 3v6h6"/><path d="M13 11v7M9.5 14.5L13 18l3.5-3.5"/></svg><span>PCAP 生成</span></a>
+            <a href="/pcapedit.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l6 6v6"/><path d="M15 3v6h6"/><path d="M20.5 14.5l3 3L16 25H13v-3z"/></svg><span>PCAP 修改</span></a>
+            <a href="/pcapflow.html" class="side-link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l4-6 3 3 4-7 3 4 4-6"/><circle cx="7" cy="11" r="1.4"/><circle cx="14" cy="7" r="1.4"/><circle cx="21" cy="5" r="1.4"/></svg><span>PCAP 流分析</span></a>
+            <a href="/regex.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4H4v18h3M19 4h3v18h-3"/><path d="M13 9v8M9.5 11l7 4M16.5 11l-7 4"/></svg><span>正则匹配</span></a>
+            <a href="/md5.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L7 23M19 3l-3 20M4 9h18M3 17h18"/></svg><span>MD5 计算</span></a>
+            <a href="/string.html" class="side-link"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 5l-6 16M8 9l-4 4 4 4M18 9l4 4-4 4"/></svg><span>字符串转换</span></a>
+            <a href="/cron.html" class="side-link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Crontab</span></a>
+            <a href="/base64.html" class="side-link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="14" width="4" height="6" rx="2"/><rect x="6" y="4" width="4" height="6" rx="2"/><path d="M6 20h4"/><path d="M14 10h4"/><path d="M6 14h2v6"/><path d="M14 4h2v6"/></svg><span>Base64</span></a>
+            <a href="/json.html" class="side-link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg><span>JSON 工具</span></a>
+            <a href="/doc.html" class="side-link active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h9l5 5v13H5z"/><path d="M14 3v5h5"/><path d="M9 12h6M9 16h6"/></svg><span>文档转换</span></a>
+        </nav>
+        <div class="side-foot"><span class="link-led"><span class="dot"></span>LINK</span></div>
+    </aside>
+
+    <div class="content tool">
+    <main class="main">
+        <div class="container">
+            <header class="tool-head">
+                <span class="eyebrow">DC · DOC CONVERT — feishu &amp; confluence</span>
+                <h1>文档转换</h1>
+                <p>把标准 Markdown 或 HTML 文档转成可直接粘贴到飞书文档、Confluence 的格式：Markdown（飞书 / Confluence Cloud 自动转富文本）、Wiki 标记（Confluence Server/DC）、存储格式 XHTML（REST API）、富文本 HTML 与纯文本。脚本、样式与不安全链接会被剔除。</p>
+            </header>
+
+            <div class="workspace io">
+                <!-- 输入 -->
+                <div class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">输入文档</h2>
+                    </div>
+                    <div class="doc-body">
+                        <div class="doc-io">
+                            <select id="sourceFormat" class="form-select" title="输入格式">
+                                <option value="auto" selected>自动识别</option>
+                                <option value="markdown">Markdown</option>
+                                <option value="html">HTML</option>
+                            </select>
+                            <button class="btn btn-outline btn-small" onclick="loadFile()">读取文件</button>
+                            <button class="btn btn-outline btn-small" onclick="loadSample('markdown')">示例 MD</button>
+                            <button class="btn btn-outline btn-small" onclick="loadSample('html')">示例 HTML</button>
+                            <input type="file" id="fileInput" accept=".md,.markdown,.html,.htm,.txt" style="display:none" onchange="onFileChosen(event)">
+                        </div>
+                        <div class="doc-input">
+                            <label class="form-label" for="docIn">Markdown / HTML 内容</label>
+                            <textarea id="docIn" class="form-textarea" spellcheck="false" placeholder="粘贴 Markdown 或 HTML 文档，例如：# 标题&#10;&#10;正文 **加粗** 与 `代码`。"></textarea>
+                        </div>
+                        <div class="doc-actions">
+                            <button class="btn btn-primary" id="convertBtn" onclick="doConvert()">转换</button>
+                            <button class="btn btn-outline" onclick="clearAll()">清空</button>
+                            <span class="doc-tip">Ctrl+Enter 快速转换</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 输出 -->
+                <div class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">粘贴格式</h2>
+                    </div>
+                    <div class="doc-body">
+                        <div class="doc-tabs" id="tabs">
+                            <button class="doc-tab active" data-key="markdown" onclick="switchTab('markdown')">Markdown</button>
+                            <button class="doc-tab" data-key="wiki" onclick="switchTab('wiki')">Wiki 标记</button>
+                            <button class="doc-tab" data-key="storage" onclick="switchTab('storage')">存储格式</button>
+                            <button class="doc-tab" data-key="html" onclick="switchTab('html')">富文本 HTML</button>
+                            <button class="doc-tab" data-key="plain_text" onclick="switchTab('plain_text')">纯文本</button>
+                        </div>
+                        <div class="doc-hint" id="tabHint"></div>
+                        <pre class="doc-output" id="docOut">等待转换...</pre>
+                        <div class="meta-row" id="meta"></div>
+                        <div class="warn-box" id="warnBox"></div>
+                        <div class="doc-actions">
+                            <button class="copy-btn" id="copyBtn" onclick="copyCurrent()">复制结果</button>
+                            <button class="btn btn-outline btn-small" id="copySrcBtn" style="display:none" onclick="copyHtmlSource()">复制 HTML 源码</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <details class="help">
+                <summary>各目标格式的粘贴方法</summary>
+                <div class="help-body">
+                    <div class="card">
+                        <div class="card-header"><h2 class="card-title">粘贴指引</h2></div>
+                        <div class="grid">
+                            <div>
+                                <h3 style="color: var(--primary-color); margin-bottom: 0.6rem;">飞书文档</h3>
+                                <ul style="line-height: 1.8; color: var(--text-secondary);">
+                                    <li><b>Markdown</b> 标签页：只复制纯文本。飞书文档支持直接粘贴 Markdown 并自动转成标题、列表、表格、代码块。</li>
+                                    <li>若粘贴后仍是原文，用 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> 选「粘贴并匹配样式」。</li>
+                                    <li>富文本 HTML 粘贴也能保留结构，但字号、颜色等会被飞书主题覆盖。</li>
+                                </ul>
+                            </div>
+                            <div>
+                                <h3 style="color: var(--primary-color); margin-bottom: 0.6rem;">Confluence</h3>
+                                <ul style="line-height: 1.8; color: var(--text-secondary);">
+                                    <li><b>Cloud</b>：复制 Markdown，粘贴后选择「以 Markdown 粘贴 / Paste as Markdown」，表格、任务列表、带语言的代码块都会转成原生元素。</li>
+                                    <li><b>Server / DC</b>：复制「Wiki 标记」，编辑器里「插入 → 标记」（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>）后粘贴。</li>
+                                    <li><b>API 发布</b>：复制「存储格式」，作为 REST API 的 <code>body.value</code>（<code>representation=storage</code>）提交，可生成真正的代码块宏。</li>
+                                </ul>
+                            </div>
+                        </div>
+                        <div class="card" style="margin-top: 16px;">
+                            <h3 style="color: var(--primary-color); margin-bottom: 0.6rem;">转换说明</h3>
+                            <ul style="line-height: 1.8; color: var(--text-secondary);">
+                                <li>两种输入共享一套结构：标题、段落、粗体 / 斜体 / 删除线、行内代码、链接、图片、列表（含任务列表与嵌套）、引用、表格（GFM）、代码块（保留语言）、分隔线、脚注（降级为文本）。</li>
+                                <li>HTML 输入会做安全清洗：<code>&lt;script&gt;</code>、<code>&lt;style&gt;</code>、iframe、表单控件等被移除，内联样式被丢弃，<code>javascript:</code> 链接被过滤。</li>
+                                <li>表格合并单元格、图片外链等无法跨编辑器保留的能力会在告警区提示。</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </details>
+        </div>
+    </main>
+    </div>
+</div>
+
+<script>
+    const el = id => document.getElementById(id);
+    const TAB_KEYS = ['markdown', 'wiki', 'storage', 'html', 'plain_text'];
+
+    const SAMPLE_MD = [
+        '# 文档转换示例',
+        '',
+        '把 **Markdown** 或 *HTML* 转成可直接粘贴到**飞书文档**与 **Confluence** 的格式。',
+        '',
+        '## 支持的结构',
+        '',
+        '- 标题、段落、**粗体**、*斜体*、~~删除线~~、`行内代码`',
+        '- 有序 / 无序列表与嵌套',
+        '  - 第二层列表',
+        '  - [x] 已完成任务',
+        '  - [ ] 未完成任务',
+        '- 链接：[飞书开放平台](https://open.feishu.cn/)',
+        '- 引用与分隔线',
+        '',
+        '> 提示：飞书文档支持直接粘贴 Markdown，必要时用 Ctrl+Shift+V「粘贴并匹配样式」。',
+        '',
+        '---',
+        '',
+        '## 表格',
+        '',
+        '| 目标 | 格式 | 使用方式 |',
+        '| --- | :---: | --- |',
+        '| 飞书文档 | GFM Markdown | 直接粘贴 |',
+        '| Confluence Cloud | GFM Markdown | 粘贴后选「以 Markdown 粘贴」 |',
+        '| Confluence Server/DC | Wiki 标记 | 插入 → 标记 |',
+        '',
+        '## 代码块',
+        '',
+        '```rust',
+        'fn main() {',
+        '    println!("hello, feishu");',
+        '}',
+        '```',
+        '',
+        '```bash',
+        'cargo test --no-default-features',
+        '```'
+    ].join('\n');
+
+    const SAMPLE_HTML = [
+        '<!DOCTYPE html>',
+        '<html><head><style>body { color: red; }</style></head><body>',
+        '<h1>HTML 转文档示例</h1>',
+        '<p>这段 <strong>HTML</strong> 会被清洗后转成统一结构，<script>alert(1)<\/script>脚本与样式会被剔除。</p>',
+        '<h2>列表与表格</h2>',
+        '<ul><li>第一项</li><li>第二项<ul><li>嵌套项</li></ul></li></ul>',
+        '<table><thead><tr><th>系统</th><th>粘贴格式</th></tr></thead>',
+        '<tbody><tr><td>飞书文档</td><td>Markdown</td></tr>',
+        '<tr><td>Confluence</td><td>Wiki / 存储格式</td></tr></tbody></table>',
+        '<pre><code class="language-javascript">console.log("hello");</code></pre>',
+        '<blockquote><p>引用块也会保留。</p></blockquote>',
+        '<p>图片：<img src="https://example.com/demo.png" alt="示例图片"></p>',
+        '</body></html>'
+    ].join('\n');
+
+    const HINTS = {
+        markdown: '纯文本复制。<b>飞书文档</b>直接 Ctrl+V 即可自动转富文本（未转换时用 Ctrl+Shift+V 选「粘贴并匹配样式」）；<b>Confluence Cloud</b> 粘贴后选「以 Markdown 粘贴」。',
+        wiki: '<b>Confluence Server / DC</b>：编辑器「插入 → 标记」（Ctrl+Shift+D）后粘贴本页内容。',
+        storage: '用于 <b>Confluence REST API</b>：<code>POST /wiki/api/v2/pages</code> 时 <code>body.representation = "storage"</code>，<code>body.value</code> 填本页内容。',
+        html: '点击「复制为富文本」后到目标编辑器 Ctrl+V。<b>会保留</b>标题、列表、表格、代码块结构；颜色/字号等交给飞书或 Confluence 自己的主题。',
+        plain_text: '无格式纯文本，作为最后兜底。'
+    };
+
+    let result = null;
+    let currentTab = 'markdown';
+    let busy = false;
+
+    function escHtml(s) {
+        return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function showOut(text, cls) {
+        const out = el('docOut');
+        out.textContent = text;
+        out.className = 'doc-output' + (cls ? ' ' + cls : '');
+    }
+
+    function switchTab(key) {
+        currentTab = key;
+        document.querySelectorAll('.doc-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.key === key);
+        });
+        el('tabHint').innerHTML = HINTS[key] || '';
+        const isHtml = key === 'html';
+        el('copyBtn').textContent = isHtml ? '复制为富文本' : '复制结果';
+        el('copySrcBtn').style.display = isHtml ? '' : 'none';
+        if (!result) {
+            showOut('等待转换...');
+            return;
+        }
+        showOut(result.outputs[key] || '', key === 'plain_text' ? '' : 'ok');
+    }
+
+    function setMeta(stats, detected) {
+        const items = [
+            '识别 <b class="detected">' + escHtml(detected) + '</b>',
+            '块 <b>' + stats.blocks + '</b>',
+            '标题 <b>' + stats.headings + '</b>',
+            '段落 <b>' + stats.paragraphs + '</b>',
+            '列表项 <b>' + stats.list_items + '</b>',
+            '表格 <b>' + stats.tables + '</b>',
+            '代码块 <b>' + stats.code_blocks + '</b>',
+            '链接 <b>' + stats.links + '</b>',
+            '图片 <b>' + stats.images + '</b>',
+            '字符 <b>' + stats.chars + '</b>'
+        ];
+        el('meta').innerHTML = items.map(t => '<span>' + t + '</span>').join('');
+    }
+
+    function setWarnings(warnings) {
+        const box = el('warnBox');
+        if (!warnings || warnings.length === 0) {
+            box.className = 'warn-box';
+            box.innerHTML = '';
+            return;
+        }
+        box.className = 'warn-box show';
+        box.innerHTML = warnings.map(w => '⚠ ' + escHtml(w)).join('<br>');
+    }
+
+    async function doConvert() {
+        if (busy) return;
+        const content = el('docIn').value;
+        if (!content.trim()) {
+            showOut('请先输入 Markdown 或 HTML 内容。', 'err');
+            el('meta').innerHTML = '';
+            setWarnings([]);
+            return;
+        }
+        busy = true;
+        el('convertBtn').disabled = true;
+        showOut('转换中 ...');
+        try {
+            const resp = await fetch('/api/doc/convert', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    content: content,
+                    input_format: el('sourceFormat').value
+                })
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                result = null;
+                showOut('转换失败: ' + (data.error || ('HTTP ' + resp.status)), 'err');
+                el('meta').innerHTML = '';
+                setWarnings([]);
+                return;
+            }
+            result = data.data;
+            setMeta(result.stats, result.detected_format);
+            setWarnings(result.warnings);
+            switchTab(currentTab);
+        } catch (e) {
+            result = null;
+            showOut('请求失败: ' + e.message, 'err');
+            setWarnings([]);
+        } finally {
+            busy = false;
+            el('convertBtn').disabled = false;
+        }
+    }
+
+    async function copyText(text, button) {
+        try {
+            await navigator.clipboard.writeText(text);
+            flash(button, '已复制 ✓');
+            return true;
+        } catch (e) {
+            // 退回到隐藏 textarea + execCommand
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.style.cssText = 'position:fixed;left:-9999px;top:0;';
+            document.body.appendChild(area);
+            area.select();
+            let ok = false;
+            try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+            area.remove();
+            if (ok) flash(button, '已复制 ✓');
+            else alert('复制失败，请手动选中输出内容复制。');
+            return ok;
+        }
+    }
+
+    function copyRichHtml(html, plain) {
+        const holder = document.createElement('div');
+        holder.contentEditable = 'true';
+        holder.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+        holder.innerHTML = html;
+        document.body.appendChild(holder);
+        const range = document.createRange();
+        range.selectNodeContents(holder);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+        selection.removeAllRanges();
+        holder.remove();
+        if (ok) return true;
+        // 部分 WebView 下 execCommand 不可用，再尝试异步剪贴板 API
+        if (navigator.clipboard && window.ClipboardItem) {
+            try {
+                return navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([html], { type: 'text/html' }),
+                    'text/plain': new Blob([plain], { type: 'text/plain' })
+                })]).then(() => true).catch(() => false);
+            } catch (_) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    async function copyCurrent() {
+        if (!result) { alert('请先转换文档'); return; }
+        const btn = el('copyBtn');
+        if (currentTab === 'html') {
+            const html = result.outputs.html;
+            const plain = result.outputs.plain_text;
+            const done = copyRichHtml(html, plain);
+            if (done === true) { flash(btn, '已复制富文本 ✓'); return; }
+            const ok = await done;
+            if (ok) { flash(btn, '已复制富文本 ✓'); return; }
+            alert('复制为富文本失败，请改用「复制 HTML 源码」或直接手选复制。');
+            return;
+        }
+        await copyText(result.outputs[currentTab] || '', btn);
+    }
+
+    function copyHtmlSource() {
+        if (result) copyText(result.outputs.html, el('copySrcBtn'));
+    }
+
+    function flash(button, text) {
+        const old = button.textContent;
+        button.textContent = text;
+        setTimeout(() => { button.textContent = old; }, 1300);
+    }
+
+    function loadSample(kind) {
+        el('docIn').value = kind === 'html' ? SAMPLE_HTML : SAMPLE_MD;
+        el('sourceFormat').value = kind === 'html' ? 'html' : 'markdown';
+        currentTab = 'markdown';
+        doConvert();
+    }
+
+    function loadFile() {
+        el('fileInput').click();
+    }
+
+    function onFileChosen(event) {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            el('docIn').value = String(reader.result || '');
+            const name = (file.name || '').toLowerCase();
+            el('sourceFormat').value = (name.endsWith('.html') || name.endsWith('.htm')) ? 'html' : 'markdown';
+            doConvert();
+        };
+        reader.readAsText(file, 'utf-8');
+        event.target.value = '';
+    }
+
+    function clearAll() {
+        el('docIn').value = '';
+        el('sourceFormat').value = 'auto';
+        result = null;
+        showOut('等待转换...');
+        el('meta').innerHTML = '';
+        setWarnings([]);
+    }
+
+    document.addEventListener('keydown', function (e) {
+        if (e.ctrlKey && e.key === 'Enter') {
+            e.preventDefault();
+            doConvert();
+        }
+    });
+
+    // 初始加载示例并转换，打开页面即可看到效果
+    el('docIn').value = SAMPLE_MD;
+    switchTab('markdown');
+    doConvert();
+</script>
+</body>
+</html>

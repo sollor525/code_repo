@@ -1,12 +1,13 @@
 //! Crontab 时间计算：解析 5-7 字段的 CRON 表达式，给出中文解释与未来若干次执行
 //! 时间；并支持把「每周 / 每天 / 每小时 / 每 N 分钟 / 每 N 秒」等选项转换为 CRON 配置。
 //!
-//! 纯逻辑，不依赖外部 cron crate：手写字段解析 + 按分钟步进枚举匹配时间（秒级在
-//! 匹配分钟内展开），覆盖 `*`、范围 `a-b`、步长 `*/n`、`a-b/n`、列表 `a,b,c`、
+//! 纯逻辑，不依赖外部 cron crate：手写字段解析 + 按天推进（日内枚举时/分/秒）计算
+//! 后续执行时间，覆盖 `*`、范围 `a-b`、步长 `*/n`、`a-b/n`、列表 `a,b,c`、
 //! 月份/星期名称，以及 `@yearly/@monthly/@weekly/@daily/@hourly/@reboot` 宏。
-//! 不支持 Quartz 的 `L / W / #` 等高级语法（遇到时报错）。
+//! 不支持 Quartz 的 `L / W / #` 等高级语法（遇到时报错，但 WED / JUL 这类名称
+//! 不误判）。
 
-use chrono::{DateTime, Datelike, Duration, Local, Timelike};
+use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -137,10 +138,22 @@ fn name_to_num(tok: &str, kind: FieldKind) -> Option<u32> {
 fn resolve(tok: &str, kind: FieldKind, min: u32, max: u32) -> Result<u32, String> {
     let tok = tok.trim();
     let v = if let Some(n) = name_to_num(tok, kind) {
+        // 名称优先：WED / JUL 等合法名称不能因为含 L / W 被当成高级语法
         n
     } else {
-        tok.parse::<u32>()
-            .map_err(|_| format!("无法识别的取值「{tok}」"))?
+        match tok.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                // 只有走到数值解析失败这一步，才把 L / W / # 判为不支持的高级语法
+                if tok
+                    .chars()
+                    .any(|c| matches!(c, 'L' | 'l' | 'W' | 'w' | '#'))
+                {
+                    return Err(format!("暂不支持 L / W / # 等高级语法：{tok}"));
+                }
+                return Err(format!("无法识别的取值「{tok}」"));
+            }
+        }
     };
     if v < min || v > max {
         return Err(format!("取值「{tok}」超出有效范围 {min}-{max}"));
@@ -152,9 +165,6 @@ fn parse_field(spec: &str, min: u32, max: u32, kind: FieldKind) -> Result<Vec<u3
     let spec = spec.trim();
     if spec.is_empty() {
         return Err("存在空字段".to_string());
-    }
-    if spec.contains('L') || spec.contains('l') || spec.contains('W') || spec.contains('w') || spec.contains('#') {
-        return Err("暂不支持 L / W / # 等高级语法".to_string());
     }
     if spec == "*" || spec == "?" {
         return Ok((min..=max).collect());
@@ -198,9 +208,14 @@ fn parse_field(spec: &str, min: u32, max: u32, kind: FieldKind) -> Result<Vec<u3
         }
         let st = step.unwrap_or(1);
         let mut v = lo;
-        while v <= hi {
+        // checked_add：超大步长（如 */4294967295）在 u32 上溢出时直接结束，
+        // 不能 panic，也不能回绕成死循环
+        loop {
             out.insert(v);
-            v += st;
+            match v.checked_add(st) {
+                Some(next) if next <= hi => v = next,
+                _ => break,
+            }
         }
     }
     if out.is_empty() {
@@ -362,7 +377,10 @@ fn value_label(v: &str, kind: FieldKind) -> String {
             }
         }
         FieldKind::Month => {
-            let n = num.as_deref().or(Some(v)).and_then(|s| s.parse::<u32>().ok());
+            let n = num
+                .as_deref()
+                .or(Some(v))
+                .and_then(|s| s.parse::<u32>().ok());
             match n {
                 Some(n) => format!("{n} 月"),
                 None => v.to_string(),
@@ -433,23 +451,18 @@ impl CronSchedule {
         format!("{} 执行", clauses.join("，"))
     }
 
-    fn minute_matches(&self, t: &DateTime<Local>) -> bool {
-        if !self.mins.contains(&t.minute()) {
-            return false;
-        }
-        if !self.hours.contains(&t.hour()) {
-            return false;
-        }
-        if !self.months.contains(&t.month()) {
+    /// 判断某一天是否满足「月 / 日 / 周 / 年」条件（时、分、秒在日内枚举）。
+    fn day_matches(&self, date: NaiveDate) -> bool {
+        if !self.months.contains(&date.month()) {
             return false;
         }
         if let Some(years) = &self.years {
-            if !years.contains(&t.year()) {
+            if !years.contains(&date.year()) {
                 return false;
             }
         }
-        let dom_ok = self.doms.contains(&t.day());
-        let dow_ok = self.dows.contains(&t.weekday().num_days_from_sunday());
+        let dom_ok = self.doms.contains(&date.day());
+        let dow_ok = self.dows.contains(&date.weekday().num_days_from_sunday());
         if self.dom_restricted && self.dow_restricted {
             dom_ok || dow_ok
         } else {
@@ -457,43 +470,71 @@ impl CronSchedule {
         }
     }
 
-    /// 计算 `now` 之后的若干次执行时间（按分钟步进，秒在匹配分钟内展开）
-    fn next_times(&self, now: DateTime<Local>, count: usize) -> (Vec<DateTime<Local>>, Option<String>) {
-        let mut results: Vec<DateTime<Local>> = Vec::new();
-        // 截断到当前分钟边界
-        let mut t = now
-            .with_second(0)
-            .and_then(|x| x.with_nanosecond(0))
-            .unwrap_or(now);
-        let mut iter: u64 = 0;
-        const MAX_ITER: u64 = 6_000_000; // ~11 年的分钟数，足够覆盖每年一次的场景
+    /// 计算 `now` 之后的若干次执行时间。
+    ///
+    /// 采用「按天推进 + 日内枚举时/分/秒」而不是逐分钟暴力扫描：稀疏表达式（每年 /
+    /// 闰日 / 7 字段年字段）也能在有限步内完成，不会出现每分钟循环数百万次的放大。
+    /// 若在向后 200 年内一次都找不到（例如 2 月 30 日），返回清晰错误。
+    fn next_times(
+        &self,
+        now: DateTime<Local>,
+        count: usize,
+    ) -> Result<(Vec<DateTime<Local>>, Option<String>), String> {
+        // 最多向后查找的天数（200 年，覆盖 7 字段年字段 1970-2099）
+        const MAX_DAYS: u32 = 366 * 200;
 
-        while results.len() < count && iter < MAX_ITER {
-            if self.minute_matches(&t) {
-                for &s in &self.secs {
-                    if let Some(cand) = t.with_second(s) {
-                        if cand > now {
-                            results.push(cand);
-                            if results.len() >= count {
-                                break;
+        let mut results: Vec<DateTime<Local>> = Vec::new();
+        let mut date = now.date_naive();
+        let mut days = 0u32;
+
+        while results.len() < count && days < MAX_DAYS {
+            if self.day_matches(date) {
+                'day: for &h in &self.hours {
+                    for &m in &self.mins {
+                        for &s in &self.secs {
+                            if let Some(cand) = local_datetime(date, h, m, s) {
+                                if cand > now {
+                                    results.push(cand);
+                                    if results.len() >= count {
+                                        break 'day;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            t = t + Duration::minutes(1);
-            iter += 1;
+            let Some(next) = date.succ_opt() else { break };
+            date = next;
+            days += 1;
         }
 
+        if results.is_empty() {
+            return Err(
+                "在向后 200 年内未找到匹配的执行时间，请检查表达式（例如 2 月 30 日永远不会触发）"
+                    .to_string(),
+            );
+        }
         let note = if results.len() < count {
             Some(format!(
-                "在约 11 年内仅找到 {} 次执行时间（可能是较稀疏的表达式）",
+                "在向后 200 年内仅找到 {} 次执行时间（表达式较稀疏）",
                 results.len()
             ))
         } else {
             None
         };
-        (results, note)
+        Ok((results, note))
+    }
+}
+
+/// 把「日期 + 时分秒」组合成本地时间；夏令时跳过的时刻返回 `None`。
+fn local_datetime(date: NaiveDate, h: u32, m: u32, s: u32) -> Option<DateTime<Local>> {
+    let time = NaiveTime::from_hms_opt(h, m, s)?;
+    match Local.from_local_datetime(&date.and_time(time)) {
+        LocalResult::Single(t) => Some(t),
+        // 夏令时回拨造成的重复时刻取较早的一次
+        LocalResult::Ambiguous(earliest, _) => Some(earliest),
+        LocalResult::None => None,
     }
 }
 
@@ -520,10 +561,16 @@ pub fn explain(expr: &str, count: usize) -> Result<CronExplainResponse, String> 
     let sched = parse_expression(&normalized)?;
     let field_count = normalized.split_whitespace().count();
     let count = count.clamp(1, 50);
-    let (times, note) = sched.next_times(Local::now(), count);
+    let (times, note) = sched.next_times(Local::now(), count)?;
     let next_times = times
         .iter()
-        .map(|t| format!("{} {}", t.format("%Y-%m-%d %H:%M:%S"), zh_dow(t.weekday().num_days_from_sunday())))
+        .map(|t| {
+            format!(
+                "{} {}",
+                t.format("%Y-%m-%d %H:%M:%S"),
+                zh_dow(t.weekday().num_days_from_sunday())
+            )
+        })
         .collect();
 
     Ok(CronExplainResponse {
@@ -662,5 +709,84 @@ mod tests {
             day_of_month: None,
         };
         assert_eq!(build(&req).unwrap().expression, "30 9 * * 1");
+    }
+
+    /// `explain` 的错误类型没有 Debug（响应结构只需要 Serialize），测试里用这个辅助函数
+    fn explain_err(expr: &str) -> String {
+        match explain(expr, 1) {
+            Ok(_) => panic!("期望表达式报错：{expr}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn weekday_and_month_names_are_valid_not_advanced_syntax() {
+        // WED 含 W、JUL 含 L：旧实现的字段级 L/W 预检会把它们误判为 Quartz 语法
+        let r = explain("0 0 * * WED", 2).unwrap();
+        assert_eq!(r.field_count, 5);
+        assert_eq!(r.next_times.len(), 2);
+        for t in &r.next_times {
+            assert!(t.contains("周三"), "应为周三：{t}");
+        }
+
+        let r = explain("0 0 1 JUL *", 1).unwrap();
+        let month_desc = r
+            .fields
+            .iter()
+            .find(|f| f.label == "月")
+            .map(|f| f.desc.clone())
+            .unwrap();
+        assert_eq!(month_desc, "7 月");
+        assert!(r.next_times[0].contains("-07-01 "), "{:?}", r.next_times);
+    }
+
+    #[test]
+    fn advanced_syntax_still_rejected() {
+        // 真正的高级语法（数值解析路径上的 L / W / #）仍要报错
+        for expr in ["0 0 L * *", "0 0 15W * *", "0 0 * * MON#2", "0 0 LW * *"] {
+            let err = explain_err(expr);
+            assert!(
+                err.contains("L / W / #") || err.contains("无法识别"),
+                "{expr}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn huge_steps_do_not_panic_or_hang() {
+        // 步长接近 u32::MAX：旧实现 `v += st` 会溢出 panic / 回绕死循环
+        let r = explain("*/4294967295 * * * *", 2).unwrap();
+        assert_eq!(r.next_times.len(), 2);
+
+        // 年字段的超大步长同样不能 panic；只剩 1970 → 已过去，应返回清晰错误
+        let err = explain_err("0 0 0 1 1 * */4294967295");
+        assert!(err.contains("未找到"), "{err}");
+    }
+
+    #[test]
+    fn sparse_expressions_are_bounded_and_correct() {
+        // 闰日：按天推进应快速返回 3 次，且都是 2 月 29 日
+        let r = explain("0 0 29 2 *", 3).unwrap();
+        assert_eq!(r.next_times.len(), 3);
+        for t in &r.next_times {
+            assert!(t.contains("-02-29 "), "应为闰日：{t}");
+        }
+
+        // 永远不会触发的表达式：返回明确错误而不是空列表
+        let err = explain_err("0 0 31 2 *");
+        assert!(err.contains("未找到"), "{err}");
+
+        // 稀疏年字段（2095）也应在有限步内找到
+        let r = explain("0 0 0 1 1 * 2095", 1).unwrap();
+        assert!(
+            r.next_times[0].starts_with("2095-01-01"),
+            "{:?}",
+            r.next_times
+        );
+
+        // 能找到但次数不足时保留 note（不报错）
+        let r = explain("0 0 0 1 1 * 2090-2091", 5).unwrap();
+        assert_eq!(r.next_times.len(), 2);
+        assert!(r.note.unwrap().contains("仅找到 2 次"));
     }
 }

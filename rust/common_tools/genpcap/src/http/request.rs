@@ -86,7 +86,8 @@ impl HttpRequest {
         let mut request = String::new();
 
         // 请求行
-        request.push_str(&format!("{} {} {}\r\n",
+        request.push_str(&format!(
+            "{} {} {}\r\n",
             self.method.as_str(),
             self.uri,
             self.version.as_str()
@@ -107,9 +108,11 @@ impl HttpRequest {
             headers.insert("Content-Length".to_string(), body.len().to_string());
         }
 
-        // 头部
-        for (key, value) in &headers {
-            request.push_str(&format!("{}: {}\r\n", key, value));
+        // 头部：按 key 排序，保证同一请求在不同进程（HashMap 随机种子）下字节一致。
+        let mut keys: Vec<&String> = headers.keys().collect();
+        keys.sort();
+        for key in keys {
+            request.push_str(&format!("{}: {}\r\n", key, headers[key]));
         }
 
         // 空行

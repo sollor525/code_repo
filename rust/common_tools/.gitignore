@@ -10,3 +10,17 @@
 *.log
 *.pcap
 /release/
+
+# 内置示例抓包 / 测试夹具（编译期 include_bytes! 使用，必须纳入版本控制）
+!/static/fixtures/*.pcap
+!/pcapflow/tests/fixtures/*.pcap
+
+# 仓库根 .gitignore 忽略 *.md / Cargo.lock；本项目需要的归属说明与可复现锁文件要显式放行。
+!/pcapflow/README.md
+!/pcapflow/LICENSE
+!/src-tauri/Cargo.lock
+!/genpcap/Cargo.lock
+!/pcapflow/Cargo.lock
+
+# 本机 DSH 沙箱权限诊断产物（环境生成，非项目文件）
+.dsh-acl-report/

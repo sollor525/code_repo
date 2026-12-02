@@ -161,23 +161,15 @@ pub fn decode(input: &str) -> Result<Decoded, String> {
         }
         // 填充符之后不应再出现数据字符
         if pad > 0 {
-            return Err(format!(
-                "位置 {}：填充符「=」之后不应再有数据字符",
-                i + 1
-            ));
+            return Err(format!("位置 {}：填充符「=」之后不应再有数据字符", i + 1));
         }
         match b {
             b'+' | b'/' => saw_std = true,
             b'-' | b'_' => saw_url = true,
             _ => {}
         }
-        let v = decode_val(b).ok_or_else(|| {
-            format!(
-                "位置 {}：无效的 Base64 字符「{}」",
-                i + 1,
-                escape_char(b)
-            )
-        })?;
+        let v = decode_val(b)
+            .ok_or_else(|| format!("位置 {}：无效的 Base64 字符「{}」", i + 1, escape_char(b)))?;
         vals.push(v);
     }
 
@@ -268,7 +260,13 @@ fn hex_dump(bytes: &[u8]) -> String {
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let ascii: String = chunk
             .iter()
-            .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+            .map(|&b| {
+                if (0x20..0x7F).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
             .collect();
         out.push_str(&format!(
             "{:08x}  {:<47}  |{}|\n",
@@ -370,7 +368,11 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ];
         for (plain, b64) in cases {
-            assert_eq!(encode(plain.as_bytes(), false, true, 0), b64, "编码 {plain}");
+            assert_eq!(
+                encode(plain.as_bytes(), false, true, 0),
+                b64,
+                "编码 {plain}"
+            );
             if !b64.is_empty() {
                 assert_eq!(decode(b64).unwrap().bytes, plain.as_bytes(), "解码 {b64}");
             }
@@ -437,7 +439,11 @@ mod tests {
         for url_safe in [false, true] {
             for padding in [false, true] {
                 let enc = encode(&data, url_safe, padding, 0);
-                assert_eq!(decode(&enc).unwrap().bytes, data, "url={url_safe} pad={padding}");
+                assert_eq!(
+                    decode(&enc).unwrap().bytes,
+                    data,
+                    "url={url_safe} pad={padding}"
+                );
             }
         }
     }

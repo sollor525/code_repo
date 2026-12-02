@@ -1,171 +1,80 @@
-# 通用工具集 API 文档
+# 开发辅助工具 API 参考
 
-## 🌐 Web 界面访问
+应用是 Tauri 桌面程序，内嵌 axum 服务只监听 `127.0.0.1` 的随机端口（服务模式可用
+`CT_PORT` 固定端口）。页面与 API 同源；文件上传类接口直接使用请求体原始字节，参数放在
+查询串，避免 base64 膨胀。
 
-启动服务后，可以通过以下地址访问：
+## 访问与鉴权
 
-- **主页**: http://localhost:3030
-- **网络序转换**: http://localhost:3030/network.html
-- **报文分析**: http://localhost:3030/packet.html
-- **正则匹配**: http://localhost:3030/regex.html
-- **API 文档**: http://localhost:3030/ (JSON 格式)
+- 在浏览器打开 `http://127.0.0.1:<port>/`，页面响应会下发
+  `ct_session=<随机 token>` 的 `HttpOnly; SameSite=Strict` Cookie。
+- `/api/*` 必须携带该 Cookie；命令行工具可先 `curl -c cookies.txt /` 再 `-b cookies.txt`。
+- 还接受测试用 `x-ct-token: <token>` 头（token 只在页面 Cookie 中，不提供读取接口）。
+- 请求校验本机 `Host`、`Origin` 与 `Sec-Fetch-Site`。服务模式通过反向代理对外时需设置
+  `CT_ALLOW_REMOTE=1`。
+- 统一 JSON 包装：`{"success": bool, "data": ..., "error": null|string, "timestamp": ...}`。
+  参数校验失败通常返回 400 JSON；超过上传上限返回 413；`/health` 无需鉴权。
+- 软件默认自编译日期起 **6 个日历月**有效（`CT_LICENSE_MONTHS` 可调整）；到期或检测到
+  系统时间回拨时，所有路由（含页面/静态资源/API）返回 403 停用页。
 
-## 📱 功能特性
+## 端点
 
-### 🏠 主页 (index.html)
-- 项目介绍和特性展示
-- 快速导航到各功能页面
-- API 使用示例
-- 技术栈说明
-- 部署指南
+| 方法 | 路径 | 请求 |
+|------|------|------|
+| GET | `/health` | 健康检查 |
+| GET | `/api` | 端点信息 |
+| POST | `/api/network/convert` | JSON：`{value, conversion_type}`，后者的值为 `ip_to_network/ip_to_host/port_to_network/port_to_host/int_to_network/int_to_host` |
+| POST | `/api/packet/analyze` | JSON：`{hex_data}` |
+| POST | `/api/packet/export` | JSON：`{hex_data, output_dir?, filename?}`，保存到目录 |
+| POST | `/api/packet/download` | JSON：`{hex_data}`，返回 `.pcap` 字节 |
+| POST | `/api/pcap/generate` | JSON：生成参数，返回 `generated.pcap` 附件 |
+| POST | `/api/pcap/save` | JSON：生成参数 + `output_dir?/filename?`，保存并返回路径 |
+| POST | `/api/pcapedit/preview` | 请求体：PCAP 字节；查询串：`f_*`、`protocol`、`new_*` |
+| POST | `/api/pcapedit/modify` | 同上；查询串另含 `output_dir`、`filename`，改写后保存 |
+| POST | `/api/pcapflow/analyze` | 请求体：PCAP 字节（最多 500 MB）；查询串为过滤/分页/验证参数 |
+| POST | `/api/pcapflow/export` | 请求体：PCAP 字节；查询串同上，导出 `not_blocked` 会话并保存 |
+| POST | `/api/regex/match` | JSON：`{pattern, test_string, case_sensitive, multi_line, dot_all}` |
+| POST | `/api/md5/calculate` | JSON：`{text}`（不再接受 `file_path`） |
+| POST | `/api/md5/calculate_file` | 请求体：文件字节（≤64 MiB） |
+| POST | `/api/string/convert` | JSON：`{input, conversion_type}`（`unicode_to_octal` / `octal_to_unicode` / `auto`） |
+| POST | `/api/cron/explain` | JSON：`{expression, count?}` |
+| POST | `/api/cron/build` | JSON：频率预设参数 |
+| POST | `/api/base64/encode` | JSON：`{input, ...}` |
+| POST | `/api/base64/decode` | JSON：`{input, ...}` |
+| POST | `/api/json/format` | JSON：`{input, pretty, sort_keys?, use_tabs?, escape_unicode?}` |
+| POST | `/api/json/search` | JSON：`{input, mode, query, limit?}` |
+| POST | `/api/doc/convert` | JSON：`{content, input_format: auto|markdown|html}`，≤8 MB |
 
-### 🌐 网络序转换 (network.html)
-- **IP地址转换**: IPv4/IPv6 与十六进制格式互转
-- **端口转换**: 主机序与网络序互转
-- **整数转换**: 32位/64位整数转换
-- **实时转换**: 输入即可看到结果
-- **格式支持**: 十进制、十六进制格式
+## PCAP 流分析查询参数
 
-### 📦 报文分析 (packet.html)
-- **Hex数据解析**: 支持多种格式输入
-- **协议分析**: 以太网、IP、TCP/UDP、ICMP
-- **示例数据**: 内置TCP、UDP、ICMP示例
-- **PCAP导出**: 一键导出标准PCAP文件
-- **拖拽支持**: 支持拖拽文本文件
+`/api/pcapflow/analyze` 与 `/export` 支持：
 
-### 🔍 正则匹配 (regex.html)
-- **实时匹配**: 输入即可看到匹配结果
-- **高级选项**: 大小写敏感、多行模式、点号匹配所有字符
-- **内置示例**: 邮箱、电话、URL、IP地址常用正则
-- **捕获组显示**: 显示所有捕获组和位置信息
-- **一键使用**: 快速使用常用正则表达式
+- 过滤：`protocol`、`src_ip`、`dst_ip`、`src_port`、`dst_port`、`min_packets/max_packets`、
+  `min_bytes/max_bytes`、`complete=1`、`one_way=1`、`mirror_incomplete=1`、`scanned=1`
+- 排序分页：`sort`、`desc=1`、`limit`（默认 200，最大 5000）、`offset`
+- 缓存复用：首次 `analyze` 响应返回 `cache_id`；后续翻页/筛选/验证请求可传
+  `cache_id` 并留空请求体，服务端复用已解析结果（≤16 MiB 文件才会返回 id）。
+- 分析：`scan=0` 关闭扫描；`scan_window_ms`、`scan_*_threshold` 覆盖 NPatch V1 阈值；
+  `idle_timeout_ms` 启用空闲切分；`verbose=1` 输出完整 JSON/CSV
+- 阻断验证：`verify_mode=one_way|ack|syn|hijack|web_scan`；结果
+  `blocked/not_blocked/unknown/not_applicable`，抓包不完整时 `unknown`，不会伪装成
+  `not_blocked`。
 
-## 🎨 设计特色
+响应包含 `file`、`summary`、`sessions`（当前页）、`scan`、可选 `verification`、
+`matched_sessions`、`returned_sessions`、`page/page_count/page_size`、`json_text`、
+`csv_text`、`warnings`、`cache_id`。`export` 返回 `filename/path/size/total/blocked/not_blocked/
+unknown/exported_packets/linktype`。
 
-### 视觉设计
-- **现代渐变背景**: 紫色到蓝色的渐变效果
-- **卡片式布局**: 清晰的功能分区
-- **响应式设计**: 支持桌面、平板、手机
-- **动画效果**: 页面加载动画和交互反馈
+## 保存与默认目录
 
-### 交互体验
-- **实时反馈**: 输入即可看到结果
-- **加载动画**: 操作过程中的视觉反馈
-- **快捷键支持**: Ctrl+Enter 执行操作
-- **错误提示**: 友好的错误信息显示
+- 所有保存接口（`packet/export`、`pcap/save`、`pcapedit/modify`、`pcapflow/export`）
+  共用安全写盘逻辑：`filename` 只取 basename、自动补 `.pcap`、同名自动追加 `_1`；
+  `output_dir` 为空时使用用户下载目录下的 `common_tools`，不可用时回退当前目录。
+- 默认目录可在页面上修改；路径会回显到响应的 `path` 字段。
 
-### 暗色主题支持
-- 自动检测系统主题偏好
-- 优雅的暗色模式适配
-- 保持良好的可读性
+## 兼容性
 
-## 🛠️ 技术实现
-
-### 前端技术
-- **纯 HTML/CSS/JavaScript**: 无框架依赖
-- **现代 CSS**: Grid、Flexbox、CSS变量
-- **原生 JavaScript**: ES6+ 特性
-- **Fetch API**: 异步HTTP请求
-
-### 后端集成
-- **RESTful API**: 标准的JSON接口
-- **CORS支持**: 跨域资源共享
-- **静态文件服务**: 高性能文件服务
-- **错误处理**: 统一的错误响应格式
-
-## 🚀 使用指南
-
-### 快速开始
-1. 启动服务：`cargo run -- --host 0.0.0.0 --port 3030`
-2. 浏览器访问：http://localhost:3030
-3. 选择需要的功能页面
-4. 输入数据，查看结果
-
-### 高级功能
-- **API调用**: 可以直接调用RESTful API
-- **批量处理**: 支持大量数据处理
-- **数据导出**: 支持PCAP文件导出
-- **正则测试**: 复杂正则表达式测试
-
-## 📱 移动端适配
-
-### 响应式特性
-- **自适应布局**: 根据屏幕大小调整布局
-- **触摸友好**: 按钮和输入框适合触摸操作
-- **优化的导航**: 移动端导航菜单
-- **简化界面**: 移动端简化复杂操作
-
-### 性能优化
-- **懒加载**: 图片和非关键资源懒加载
-- **缓存策略**: 合理的浏览器缓存
-- **压缩资源**: CSS/JavaScript压缩
-- **CDN就绪**: 支持CDN部署
-
-## 🔧 自定义配置
-
-### 环境变量
-- `RUST_LOG`: 日志级别 (info/debug/trace)
-- `HOST`: 服务器绑定地址
-- `PORT`: 服务器监听端口
-
-### 主题定制
-- **CSS变量**: 修改 `:root` 中的变量
-- **颜色方案**: 自定义主色调和强调色
-- **字体设置**: 修改字体族和大小
-- **动画效果**: 调整动画速度和效果
-
-## 📊 性能指标
-
-### 前端性能
-- **首次加载**: < 2秒
-- **交互响应**: < 100ms
-- **页面切换**: 流畅动画
-- **内存占用**: 轻量级资源使用
-
-### 后端性能
-- **API响应**: < 50ms
-- **并发支持**: 高并发处理
-- **内存效率**: Rust零成本抽象
-- **CPU使用**: 低CPU占用
-
-## 🔒 安全考虑
-
-### 前端安全
-- **XSS防护**: 输入输出过滤
-- **CSRF防护**: 请求验证
-- **HTTPS支持**: 生产环境建议
-- **内容安全策略**: 可配置CSP
-
-### 后端安全
-- **输入验证**: 严格的输入检查
-- **错误处理**: 不暴露敏感信息
-- **速率限制**: 可选的API限流
-- **日志记录**: 完整的操作日志
-
-## 🎯 最佳实践
-
-### 开发建议
-- 使用现代浏览器获得最佳体验
-- 大数据量时建议分批处理
-- 复杂正则建议先测试再使用
-- PCAP文件建议配合Wireshark使用
-
-### 部署建议
-- 生产环境使用反向代理
-- 启用HTTPS加密传输
-- 配置适当的资源限制
-- 监控服务状态和性能
-
-## 🆘 故障排除
-
-### 常见问题
-- **页面无法加载**: 检查服务是否正常启动
-- **API请求失败**: 检查网络连接和CORS设置
-- **样式显示异常**: 清除浏览器缓存
-- **功能不正常**: 查看浏览器控制台错误
-
-### 联系支持
-- 查看项目README文档
-- 提交GitHub Issue
-- 查看API响应详情
-- 检查服务器日志
+- 经典 PCAP（非 pcapng）；支持 Ethernet/VLAN、Linux cooked SLL/SLL2、Raw IP。
+- 链路层类型：1(Ethernet)、101(Raw IP)、113(SLL1)、228(Raw IPv4)、229(Raw IPv6)、
+  276(SLL2)；65535 仅作为旧 SLL1 兼容别名。
+- 服务器不再提供任意本地路径读取；MD5 只接受上传字节。
