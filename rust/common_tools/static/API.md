@@ -62,7 +62,9 @@
   方向命中，`both` 要求两个方向都命中。另有 `verify_mode=leak` 信息泄露检测：检查
   服务器响应数据是否在 NPatch RST 之前发给客户端（`blocked`=未泄露，`not_blocked`=
   信息泄露）。`web_scan_protection=1` 启用 Web 扫描防护语义：HTTP/HTTPS 等到首个
-  HTTP 请求 / TLS ClientHello 后，再比较服务器响应与 RST/协议欺骗报文的先后。
+  HTTP 请求 / TLS ClientHello 后，再比较服务器响应与 RST/协议欺骗报文的先后。仅有
+  SYN/握手（未到请求阶段）时 NPatch 不发阻断包，返回 `not_applicable`；仅客户端→服
+  务器单向抓包无法观察服务器响应，返回 `unknown`，均不算阻断失败。
   扫描检测命中时只验证扫描源 IP 的会话（响应 `verification.scanner_only=true`），非扫描
   客户端不进入验证列表；显式 `scan=0` 关闭扫描时按全部会话验证；结果
   `blocked/not_blocked/unknown/not_applicable`，抓包不完整时 `unknown`，不会伪装成

@@ -332,6 +332,8 @@ pub const BLOCK_REASON_ORIENTATION_UNKNOWN: u8 = 12;
 pub const BLOCK_REASON_LEAK: u8 = 13;
 pub const BLOCK_REASON_NO_LEAK: u8 = 14;
 pub const BLOCK_REASON_WEB_RESPONSE_FIRST: u8 = 15;
+pub const BLOCK_REASON_WEB_ONE_WAY: u8 = 16;
+pub const BLOCK_REASON_WEB_NOT_TRIGGERED: u8 = 17;
 
 /// 会话状态码
 const STATE_CLOSED: u8 = 0;
@@ -415,7 +417,13 @@ fn blocking_reason_code(reason: &str) -> u8 {
     } else if reason.contains("未泄露") {
         BLOCK_REASON_NO_LEAK
     } else if reason.contains("Web 扫描防护") {
-        if reason.contains("未生效") {
+        if reason.contains("抓包不完整") {
+            BLOCK_REASON_UNKNOWN
+        } else if reason.contains("未触发") {
+            BLOCK_REASON_WEB_NOT_TRIGGERED
+        } else if reason.contains("仅捕获客户端") {
+            BLOCK_REASON_WEB_ONE_WAY
+        } else if reason.contains("未生效") {
             BLOCK_REASON_WEB_RESPONSE_FIRST
         } else if reason.contains("PSH/ACK") {
             BLOCK_REASON_WEB_HIJACK
@@ -935,6 +943,12 @@ fn blocking_reason_text(
         BLOCK_REASON_NO_LEAK => "未泄露：客户端收到 RST 后服务器未再发送响应数据".to_string(),
         BLOCK_REASON_WEB_RESPONSE_FIRST => {
             "Web 扫描防护未生效：服务器响应数据先于阻断报文发给客户端".to_string()
+        }
+        BLOCK_REASON_WEB_ONE_WAY => {
+            "仅捕获客户端→服务器方向，无法观察服务器响应和注入客户端的阻断报文".to_string()
+        }
+        BLOCK_REASON_WEB_NOT_TRIGGERED => {
+            "尚未捕获首个 HTTP 请求 / TLS ClientHello，Web 扫描防护未触发（正常）".to_string()
         }
         BLOCK_REASON_ORIENTATION_UNKNOWN => format!(
             "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断{}",
@@ -2423,9 +2437,27 @@ fn verify_web_scan(
             "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断 Web 扫描防护"
                 .to_string();
     } else if request_hit.is_none() {
+        if capture.mirror_incomplete {
+            result.status = BlockingStatus::Unknown.as_str().to_string();
+            result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+            result.reason =
+                "抓包不完整且未捕获首个 HTTP 请求 / TLS ClientHello，无法判断 Web 扫描防护"
+                    .to_string();
+        } else {
+            // Web 扫描防护要等首个 HTTP 请求 / ClientHello 才触发；只有 SYN/握手时
+            // NPatch 不会注入阻断报文，这是正常情况，不应算作“未阻断”。
+            result.status = BlockingStatus::NotApplicable.as_str().to_string();
+            result.status_text = BlockingStatus::NotApplicable.name_cn().to_string();
+            result.reason =
+                "尚未捕获首个 HTTP 请求 / TLS ClientHello，Web 扫描防护未触发（正常）".to_string();
+        }
+    } else if capture.client_only && direction != BlockingDirection::Server {
+        // 单向客户端抓包看不到服务器响应，也看不到注入到客户端的阻断报文，无法判定。
         result.status = BlockingStatus::Unknown.as_str().to_string();
         result.status_text = BlockingStatus::Unknown.name_cn().to_string();
-        result.reason = "未捕获首个 HTTP 请求 / TLS ClientHello，无法判断 Web 扫描防护".to_string();
+        result.reason =
+            "仅捕获客户端→服务器方向，无法观察服务器响应和注入客户端的阻断报文，无法判断 Web 扫描防护"
+                .to_string();
     } else if let Some(hit) = chosen {
         let response_before_block = response_hit
             .map(|response| packet_order(response) < packet_order(hit.packet))

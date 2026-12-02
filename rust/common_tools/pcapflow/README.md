@@ -44,8 +44,10 @@
   SYN / ACK / Hijack（默认反弹 + SYN），状态区分
   `blocked / not_blocked / unknown / not_applicable`（抓包不完整时不会误报未阻断）；
   另有 `leak` 信息泄露检测：服务器响应数据是否在 RST(窗口888) 之前发给客户端
-  （RST 之后服务器继续响应属正常）；`web_scan_protection` 开启后 HTTP/HTTPS 等到
-  首个 HTTP 请求 / TLS ClientHello，再比较服务器响应与 RST/协议欺骗报文的先后；
+  （RST 之后服务器继续响应属正常）；
+  另外 `web_scan_protection` 开启后 HTTP/HTTPS 等到首个 HTTP 请求 / TLS ClientHello，
+  再比较服务器响应与 RST/协议欺骗报文的先后；仅有 SYN/握手或仅客户端→服务器单向抓包
+  时不会误判为阻断失败（分别为 not_applicable / unknown）；
   扫描检测命中源 IP 时，验证和未阻断导出只针对扫描源 IP 的会话，普通客户端不进入验证失败列表。
 - 新增 `scan.rs`：NPatch V1 扫描器识别（仅 IPv4 TCP SYN / SYN-ACK，按 (sip,dip) 固定窗口），
   判定规则与 `scanner_detect.c` 的 V1 实现一致；窗口在超时/分析结束时判定，避免窗口中途
@@ -95,7 +97,7 @@
 ## 测试
 
 ```bash
-cargo test        # 104 个单元测试 + 26 个移植的端到端集成测试
+cargo test        # 105 个单元测试 + 26 个移植的端到端集成测试
 ```
 
 `tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的阻断模式、大小端 PCAP 与真实

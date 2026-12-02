@@ -1649,6 +1649,78 @@ mod tests {
     }
 
     #[test]
+    fn web_scan_one_way_or_syn_only_is_not_a_blocking_failure() {
+        let syn_only = vec![(
+            1_000_000,
+            build_frame(
+                CLIENT,
+                SERVER,
+                CLIENT_PORT,
+                80,
+                100,
+                0,
+                SYN,
+                64240,
+                64,
+                0,
+                &[],
+            ),
+        )];
+        let bytes = build_pcap(&syn_only);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::ReflectSyn);
+        options.web_scan_protection = true;
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.not_applicable, 1);
+        assert!(verification.entries.is_empty());
+
+        let one_way_request = vec![
+            (
+                1_000_000,
+                build_frame(
+                    CLIENT,
+                    SERVER,
+                    CLIENT_PORT,
+                    80,
+                    100,
+                    0,
+                    SYN,
+                    64240,
+                    64,
+                    0,
+                    &[],
+                ),
+            ),
+            (
+                1_000_100,
+                build_frame(
+                    CLIENT,
+                    SERVER,
+                    CLIENT_PORT,
+                    80,
+                    101,
+                    0,
+                    PSH | ACK,
+                    229,
+                    64,
+                    0,
+                    b"GET / HTTP/1.1\r\n\r\n",
+                ),
+            ),
+        ];
+        let bytes = build_pcap(&one_way_request);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.entries[0].status, "unknown");
+        assert!(
+            verification.entries[0].reason.contains("仅捕获客户端"),
+            "实际: {}",
+            verification.entries[0].reason
+        );
+    }
+
+    #[test]
     fn icmp_error_embedded_tcp_is_counted_as_tcp_stream() {
         // 外层 ICMP 目的不可达，内嵌原始 IPv4/TCP SYN；Wireshark 会把内嵌 TCP
         // 归入 tcp.stream，这里必须同样计入 TCP 会话编号。

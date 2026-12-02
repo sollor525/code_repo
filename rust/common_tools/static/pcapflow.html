@@ -489,7 +489,7 @@
                                     <li><b>双向阻断</b>：客户端和服务器两个方向都必须出现注入报文，只命中一侧会明确说明。</li>
                                     <li><b>Hijack 阶段</b>：客户端请求后注入带伪造负载的 PSH/ACK（窗口 888；TTL=60、IP-ID=0x8866 可作为高可信签名）。</li>
                                     <li><b>信息泄露检测</b>：检查服务器的 PSH/响应数据是否在 NPatch RST(窗口888) <b>之前</b>已发给客户端；RST 之后服务器继续响应是正常的，不算泄露。</li>
-                                    <li><b>Web 扫描防护</b>：勾选后 HTTP/HTTPS 业务要等首个 HTTP 请求 / TLS ClientHello 才检测；只有 RST/协议欺骗包早于服务器 HTTP 响应 / TLS ServerHello 才算阻断成功。</li>
+                                    <li><b>Web 扫描防护</b>：勾选后 HTTP/HTTPS 业务要等首个 HTTP 请求 / TLS ClientHello 才检测；只有 RST/协议欺骗包早于服务器 HTTP 响应 / TLS ServerHello 才算阻断成功。仅有 SYN/握手、尚未出现请求时 NPatch 不注入阻断包，标记为「不适用」；仅客户端→服务器单向抓包无法观察服务器响应，标记为「无法判定」。</li>
                                     <li><b>无法判定</b>：抓包为单边/缺握手时，无法确认阻断是否生效，不会误判为「未阻断」。</li>
                                 </ul>
                             </div>
