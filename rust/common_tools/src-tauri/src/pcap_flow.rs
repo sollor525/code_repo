@@ -55,6 +55,7 @@ fn same_preparation(left: &AnalyzeOptions, right: &AnalyzeOptions) -> bool {
     left.verify_mode == right.verify_mode
         && left.idle_timeout_us == right.idle_timeout_us
         && left.scan_enabled == right.scan_enabled
+        && left.web_scan_protection == right.web_scan_protection
         && left.scan.window_us == right.scan.window_us
         && left.scan.dport_threshold == right.scan.dport_threshold
         && left.scan.syn_threshold == right.scan.syn_threshold
@@ -199,6 +200,9 @@ pub struct PcapFlowQuery {
     /// 是否启用 NPatch V1 扫描检测（默认开启）
     #[serde(default = "default_true", deserialize_with = "de_bool_like")]
     pub scan: bool,
+    /// Web 扫描防护：HTTP/HTTPS 等待首个 HTTP 请求 / TLS ClientHello 后再判定
+    #[serde(default, deserialize_with = "de_bool_like")]
+    pub web_scan_protection: bool,
     /// 扫描判定窗口（毫秒，默认 2000）
     #[serde(default)]
     pub scan_window_ms: Option<u64>,
@@ -256,6 +260,7 @@ impl Default for PcapFlowQuery {
             offset: None,
             verbose: false,
             scan: true,
+            web_scan_protection: false,
             scan_window_ms: None,
             scan_dport_threshold: None,
             scan_syn_threshold: None,
@@ -339,6 +344,7 @@ impl PcapFlowQuery {
             limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             offset: self.offset.unwrap_or(0),
             scan_enabled: self.scan,
+            web_scan_protection: self.web_scan_protection,
             scan,
             idle_timeout_us: self.idle_timeout_ms.unwrap_or(0).saturating_mul(1000),
         })

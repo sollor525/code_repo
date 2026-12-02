@@ -368,7 +368,7 @@ impl BlockingMode {
                 "NPatch 反弹阻断：任一方向出现 PSH/ACK(窗口888) 伪造报文"
             }
             Self::Leak => {
-                "仅检测信息泄露：客户端收到 NPatch RST(窗口888) 后，服务器是否仍发送响应数据"
+                "仅检测信息泄露：服务器的响应数据是否在 NPatch RST(窗口888) 之前发给客户端"
             }
         }
     }

@@ -50,7 +50,8 @@
 `/api/pcapflow/analyze` 与 `/export` 支持：
 
 - 过滤：`protocol`、`src_ip`、`dst_ip`、`src_port`、`dst_port`、`min_packets/max_packets`、
-  `min_bytes/max_bytes`、`complete=1`、`one_way=1`、`mirror_incomplete=1`、`scanned=1`
+  `min_bytes/max_bytes`、`complete=1`、`one_way=1`、`mirror_incomplete=1`、`scanned=1`、
+  `web_scan_protection=1`（HTTP/HTTPS 等待首个请求/ClientHello 后判定）
 - 排序分页：`sort`、`desc=1`、`limit`（默认 200，最大 5000）、`offset`
 - 缓存复用：首次 `analyze` 响应返回 `cache_id`；后续翻页/筛选/验证请求可传
   `cache_id` 并留空请求体，服务端复用已解析结果（≤16 MiB 文件才会返回 id）。
@@ -58,8 +59,10 @@
   `idle_timeout_ms` 启用空闲切分；`verbose=1` 输出完整 JSON/CSV
 - 阻断验证：`verify_mode=<方向>_<阶段>`，方向 `client|server|both|reflect`，阶段
   `syn|ack|hijack`（如 `reflect_syn` 默认、`both_ack`、`server_hijack`）；`reflect` 为任一
-  方向命中，`both` 要求两个方向都命中。另有 `verify_mode=leak` 信息泄露检测：客户端收到
-  NPatch RST 后服务器是否仍发送响应数据（`blocked`=未泄露，`not_blocked`=信息泄露）。
+  方向命中，`both` 要求两个方向都命中。另有 `verify_mode=leak` 信息泄露检测：检查
+  服务器响应数据是否在 NPatch RST 之前发给客户端（`blocked`=未泄露，`not_blocked`=
+  信息泄露）。`web_scan_protection=1` 启用 Web 扫描防护语义：HTTP/HTTPS 等到首个
+  HTTP 请求 / TLS ClientHello 后，再比较服务器响应与 RST/协议欺骗报文的先后。
   扫描检测命中时只验证扫描源 IP 的会话（响应 `verification.scanner_only=true`），非扫描
   客户端不进入验证列表；显式 `scan=0` 关闭扫描时按全部会话验证；结果
   `blocked/not_blocked/unknown/not_applicable`，抓包不完整时 `unknown`，不会伪装成

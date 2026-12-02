@@ -220,6 +220,8 @@ pub struct SessionConfig {
     pub verify_mode: Option<BlockingMode>,
     /// 同一五元组的空闲切分阈值（微秒）；0 表示不按空闲切分（默认，与 Wireshark 一致）
     pub idle_timeout_us: u64,
+    /// Web 扫描防护：HTTP/HTTPS 业务等到首个请求后再按响应/阻断先后判定
+    pub web_scan_protection: bool,
     /// 是否保留每个会话的报文下标（只有导出未阻断 PCAP 时需要，分析大文件时关闭以省内存）
     pub capture_packet_indices: bool,
 }
@@ -229,6 +231,7 @@ impl Default for SessionConfig {
         Self {
             verify_mode: None,
             idle_timeout_us: 0,
+            web_scan_protection: false,
             capture_packet_indices: false,
         }
     }
@@ -328,6 +331,7 @@ pub const BLOCK_REASON_NON_TCP: u8 = 11;
 pub const BLOCK_REASON_ORIENTATION_UNKNOWN: u8 = 12;
 pub const BLOCK_REASON_LEAK: u8 = 13;
 pub const BLOCK_REASON_NO_LEAK: u8 = 14;
+pub const BLOCK_REASON_WEB_RESPONSE_FIRST: u8 = 15;
 
 /// 会话状态码
 const STATE_CLOSED: u8 = 0;
@@ -410,6 +414,16 @@ fn blocking_reason_code(reason: &str) -> u8 {
         BLOCK_REASON_LEAK
     } else if reason.contains("未泄露") {
         BLOCK_REASON_NO_LEAK
+    } else if reason.contains("Web 扫描防护") {
+        if reason.contains("未生效") {
+            BLOCK_REASON_WEB_RESPONSE_FIRST
+        } else if reason.contains("PSH/ACK") {
+            BLOCK_REASON_WEB_HIJACK
+        } else if reason.contains("RST") {
+            BLOCK_REASON_WEB_RST
+        } else {
+            BLOCK_REASON_NOT_BLOCKED
+        }
     } else if reason.starts_with("SYN 阻断成功") || reason.contains("+ SYN 成功") {
         BLOCK_REASON_SYN
     } else if reason.starts_with("ACK 阻断成功") || reason.contains("+ ACK 成功") {
@@ -919,6 +933,9 @@ fn blocking_reason_text(
         BLOCK_REASON_NON_TCP => "非 TCP 会话不参与 NPatch 阻断验证".to_string(),
         BLOCK_REASON_LEAK => "信息泄露：客户端收到 RST 后服务器仍发送响应数据".to_string(),
         BLOCK_REASON_NO_LEAK => "未泄露：客户端收到 RST 后服务器未再发送响应数据".to_string(),
+        BLOCK_REASON_WEB_RESPONSE_FIRST => {
+            "Web 扫描防护未生效：服务器响应数据先于阻断报文发给客户端".to_string()
+        }
         BLOCK_REASON_ORIENTATION_UNKNOWN => format!(
             "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断{}",
             mode_name
@@ -1840,9 +1857,16 @@ fn analyze_tcp_session(
         scan.scan_type = scanner_index.types.get(&client_ip).cloned();
     }
 
-    let blocking = config
-        .verify_mode
-        .map(|mode| verify_blocking(&refs, client_ip, client_port, mode, &capture));
+    let blocking = config.verify_mode.map(|mode| {
+        verify_blocking(
+            &refs,
+            client_ip,
+            client_port,
+            mode,
+            &capture,
+            config.web_scan_protection && is_web_service_port(server_port),
+        )
+    });
 
     SessionView {
         session_id,
@@ -1910,9 +1934,13 @@ fn verify_blocking(
     client_port: u16,
     mode: BlockingMode,
     capture: &CaptureAnalysis,
+    web_scan_protection: bool,
 ) -> SessionBlocking {
     if mode.is_leak() {
         return verify_leak(packets, client_ip, client_port, capture);
+    }
+    if web_scan_protection {
+        return verify_web_scan(packets, client_ip, client_port, mode, capture);
     }
     let direction = mode.direction().unwrap_or(BlockingDirection::Reflect);
     let stage = mode.stage().unwrap_or(BlockingStage::Syn);
@@ -2183,7 +2211,7 @@ fn verify_leak(
     capture: &CaptureAnalysis,
 ) -> SessionBlocking {
     let mut reset_hit: Option<&PacketInfo> = None;
-    let mut leak_hit: Option<&PacketInfo> = None;
+    let mut server_push_hit: Option<&PacketInfo> = None;
     for &packet in packets {
         let flags = TcpFlags::from_byte(tcp_flags(packet));
         let to_client = packet.dst_ip == client_ip && packet.dst_port == client_port;
@@ -2193,15 +2221,18 @@ fn verify_leak(
         }
         if flags.rst && win888 && reset_hit.is_none() {
             reset_hit = Some(packet);
-        } else if reset_hit.is_some()
-            && !flags.rst
-            && !win888
-            && packet.payload_len > 0
-            && leak_hit.is_none()
-        {
-            leak_hit = Some(packet);
+        } else if !flags.rst && !win888 && packet.payload_len > 0 && server_push_hit.is_none() {
+            server_push_hit = Some(packet);
         }
     }
+    // 信息泄露只看「服务器响应是否早于 RST」：RST 只注入给客户端，服务器本来就会继续
+    // 响应；若服务器的 PSH/数据在 RST 之前已经发给客户端，攻击者已经拿到信息。
+    let leaked = match (server_push_hit, reset_hit) {
+        (Some(push), Some(reset)) => {
+            (push.timestamp, push.frame_index) < (reset.timestamp, reset.frame_index)
+        }
+        _ => false,
+    };
 
     let mode = BlockingMode::Leak;
     let mut result = SessionBlocking {
@@ -2243,20 +2274,198 @@ fn verify_leak(
         result.status = BlockingStatus::NotApplicable.as_str().to_string();
         result.status_text = BlockingStatus::NotApplicable.name_cn().to_string();
         result.reason = "未发现向客户端注入的 RST(窗口888)，无法判断是否泄露".to_string();
-    } else if let Some(leak) = leak_hit {
+    } else if leaked {
         // 沿用 blocked/not_blocked 的机器可读状态：not_blocked 表示检测到信息泄露。
         result.status = BlockingStatus::NotBlocked.as_str().to_string();
         result.status_text = "信息泄露".to_string();
         result.reason = format!(
-            "信息泄露：客户端收到 RST(窗口888) 后，服务器仍发送了 {} 字节响应数据",
-            leak.payload_len
+            "信息泄露：服务器的 {} 字节响应数据在 RST(窗口888) 之前已发送给客户端",
+            server_push_hit
+                .map(|packet| packet.payload_len)
+                .unwrap_or(0)
         );
-        set_blocking_match(&mut result, leak, true);
+        if let Some(push) = server_push_hit {
+            set_blocking_match(&mut result, push, true);
+        }
     } else {
         result.status = BlockingStatus::Blocked.as_str().to_string();
         result.status_text = "未泄露".to_string();
-        result.reason = "未泄露：客户端收到 RST(窗口888) 后，服务器未再发送响应数据".to_string();
+        result.reason = "未泄露：服务器响应数据晚于/不存在于 RST(窗口888) 之前".to_string();
         set_blocking_match(&mut result, reset_hit.expect("已确认存在 RST"), true);
+    }
+    result
+}
+
+fn packet_order(packet: &PacketInfo) -> (u64, u64) {
+    (packet.timestamp, packet.frame_index)
+}
+
+fn is_web_service_port(port: u16) -> bool {
+    matches!(
+        port,
+        80 | 443 | 3128 | 8000 | 8008 | 8080 | 8081 | 8443 | 8888
+    )
+}
+
+/// Web 扫描防护：HTTP/HTTPS 业务要等首个 HTTP 请求 / TLS ClientHello 后才检测。
+///
+/// 阻断成功条件是「阻断报文（RST 或协议欺骗 PSH/ACK）早于服务器响应数据」；
+/// 如果服务器 HTTP response / TLS ServerHello 已经在阻断报文之前发给客户端，
+/// 说明信息已经泄露，判定为未阻断。
+fn verify_web_scan(
+    packets: &[&PacketInfo],
+    client_ip: IpAddr,
+    client_port: u16,
+    mode: BlockingMode,
+    capture: &CaptureAnalysis,
+) -> SessionBlocking {
+    let direction = mode.direction().unwrap_or(BlockingDirection::Reflect);
+    let mut request_hit: Option<&PacketInfo> = None;
+    let mut response_hit: Option<&PacketInfo> = None;
+    let mut client_hit: Option<BlockingHit<'_>> = None;
+    let mut server_hit: Option<BlockingHit<'_>> = None;
+    let mut any_hit: Option<BlockingHit<'_>> = None;
+
+    for &packet in packets {
+        let flags = TcpFlags::from_byte(tcp_flags(packet));
+        let to_client = packet.dst_ip == client_ip && packet.dst_port == client_port;
+        let from_client = packet.src_ip == client_ip && packet.src_port == client_port;
+        let to_server = !to_client;
+        let win888 = is_npatch_window(packet.tcp_window);
+        let is_rst = flags.rst;
+        let is_hijack =
+            flags.psh && flags.ack && !flags.syn && !flags.rst && packet.payload_len > 0;
+
+        if capture.orientation_known {
+            if packet.payload_len > 0 && !is_rst {
+                if from_client && request_hit.is_none() && !win888 {
+                    request_hit = Some(packet);
+                }
+                if to_client && response_hit.is_none() && !win888 {
+                    response_hit = Some(packet);
+                }
+            }
+            // NPatch 开启 Web 扫描防护后要等首个请求才注入阻断报文。
+            if request_hit.is_some() && win888 && (is_rst || is_hijack) {
+                let confidence = if is_hijack {
+                    HijackConfidence::from_signatures(
+                        packet.ip_ttl == Some(NPATCH_HIJACK_TTL),
+                        is_npatch_hijack_ip_id(packet.ip_id),
+                    )
+                } else {
+                    HijackConfidence::Low
+                };
+                let hit = BlockingHit {
+                    packet,
+                    to_client,
+                    confidence,
+                };
+                if any_hit.is_none() {
+                    any_hit = Some(hit);
+                }
+                if to_client && client_hit.is_none() {
+                    client_hit = Some(hit);
+                }
+                if to_server && server_hit.is_none() {
+                    server_hit = Some(hit);
+                }
+            }
+        }
+    }
+
+    let both_hit = client_hit.is_some() && server_hit.is_some();
+    let chosen = match direction {
+        BlockingDirection::Client => client_hit,
+        BlockingDirection::Server => server_hit,
+        BlockingDirection::Reflect => any_hit,
+        BlockingDirection::Both => {
+            if both_hit {
+                // 双向模式下取两个方向中较晚的命中，服务器响应必须晚于两者。
+                match (client_hit, server_hit) {
+                    (Some(client), Some(server)) => Some(
+                        if packet_order(client.packet) >= packet_order(server.packet) {
+                            client
+                        } else {
+                            server
+                        },
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let capability = request_hit.is_some();
+    let mut result = SessionBlocking {
+        mode: mode.slug().to_string(),
+        mode_name: mode.name_cn().to_string(),
+        status: String::new(),
+        status_text: String::new(),
+        applicable: capability,
+        reason: String::new(),
+        confidence: None,
+        matched_flags: None,
+        matched_flags_text: None,
+        matched_window: None,
+        matched_ttl: None,
+        matched_ip_id: None,
+        matched_to_client: None,
+        matched_timestamp: None,
+        matched_timestamp_text: None,
+        matched_payload_len: None,
+    };
+
+    if !capture.orientation_known {
+        result.status = BlockingStatus::Unknown.as_str().to_string();
+        result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+        result.reason =
+            "未捕获 SYN/SYN-ACK，且端口无法判定客户端/服务器方向，无法判断 Web 扫描防护"
+                .to_string();
+    } else if request_hit.is_none() {
+        result.status = BlockingStatus::Unknown.as_str().to_string();
+        result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+        result.reason = "未捕获首个 HTTP 请求 / TLS ClientHello，无法判断 Web 扫描防护".to_string();
+    } else if let Some(hit) = chosen {
+        let response_before_block = response_hit
+            .map(|response| packet_order(response) < packet_order(hit.packet))
+            .unwrap_or(false);
+        if response_before_block {
+            result.status = BlockingStatus::NotBlocked.as_str().to_string();
+            result.status_text = BlockingStatus::NotBlocked.name_cn().to_string();
+            result.reason = "Web 扫描防护未生效：服务器响应数据先于阻断报文发给客户端".to_string();
+        } else {
+            let kind = if is_npatch_window(hit.packet.tcp_window)
+                && hit.packet.tcp_flags.map(|f| f & 0x04 != 0).unwrap_or(false)
+            {
+                "RST(窗口888)"
+            } else {
+                "PSH/ACK(窗口888)"
+            };
+            result.status = BlockingStatus::Blocked.as_str().to_string();
+            result.status_text = BlockingStatus::Blocked.name_cn().to_string();
+            result.reason = format!(
+                "Web 扫描防护成功：客户端首个请求后、服务器响应前命中 {}",
+                kind
+            );
+            result.confidence = Some(hit.confidence.name_cn().to_string());
+            set_blocking_match(&mut result, hit.packet, hit.to_client);
+        }
+    } else if capture.mirror_incomplete {
+        result.status = BlockingStatus::Unknown.as_str().to_string();
+        result.status_text = BlockingStatus::Unknown.name_cn().to_string();
+        result.reason = format!(
+            "抓包不完整，无法判断 Web 扫描防护：{}",
+            capture
+                .mirror_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "存在丢包证据".to_string())
+        );
+    } else {
+        result.status = BlockingStatus::NotBlocked.as_str().to_string();
+        result.status_text = BlockingStatus::NotBlocked.name_cn().to_string();
+        result.reason = "未检测到 Web 扫描防护阻断报文".to_string();
     }
     result
 }

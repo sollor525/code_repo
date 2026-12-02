@@ -18,6 +18,8 @@
         .pf-row .form-input { width: auto; min-width: 120px; padding: 7px 10px; font-size: 0.78rem; }
         .pf-row .btn { padding: 8px 12px; font-size: 0.78rem; }
         .pf-hint { font-size: 0.7rem; color: var(--ink-faint); line-height: 1.5; }
+        .pf-check { display: flex; align-items: flex-start; gap: 6px; font-size: 0.72rem; color: var(--text-secondary); line-height: 1.5; cursor: pointer; }
+        .pf-check input { margin-top: 2px; flex: 0 0 auto; }
         .pf-file-info { font-family: var(--font-mono); font-size: 0.74rem; color: var(--cyan); word-break: break-all; }
         .pf-tabs { flex: none; display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
         .pf-tab {
@@ -208,9 +210,13 @@
                                         <option value="both_hijack">双向阻断 + Hijack</option>
                                     </optgroup>
                                     <optgroup label="信息泄露检测">
-                                        <option value="leak">信息泄露检测（RST 后服务器是否仍响应）</option>
+                                        <option value="leak">信息泄露检测（RST 前的服务器响应）</option>
                                     </optgroup>
                                 </select>
+                                <label class="pf-check" style="margin-top:8px;">
+                                    <input type="checkbox" id="webScanProtection">
+                                    <span>Web 扫描防护：HTTP 等首个请求、HTTPS 等 ClientHello，再按服务器响应/阻断报文先后判定</span>
+                                </label>
                             </div>
 
                             <div class="pf-opt-grid">
@@ -442,7 +448,8 @@
                                     <li><b>反弹阻断 + SYN</b>：默认模式，任一方向在握手完成前出现 RST（窗口 888）即判定命中。</li>
                                     <li><b>双向阻断</b>：客户端和服务器两个方向都必须出现注入报文，只命中一侧会明确说明。</li>
                                     <li><b>Hijack 阶段</b>：客户端请求后注入带伪造负载的 PSH/ACK（窗口 888；TTL=60、IP-ID=0x8866 可作为高可信签名）。</li>
-                                    <li><b>信息泄露检测</b>：只检查客户端收到 NPatch RST（窗口 888）后，服务器是否仍发送响应数据；「信息泄露」表示 RST 之后仍有服务器数据。</li>
+                                    <li><b>信息泄露检测</b>：检查服务器的 PSH/响应数据是否在 NPatch RST(窗口888) <b>之前</b>已发给客户端；RST 之后服务器继续响应是正常的，不算泄露。</li>
+                                    <li><b>Web 扫描防护</b>：勾选后 HTTP/HTTPS 业务要等首个 HTTP 请求 / TLS ClientHello 才检测；只有 RST/协议欺骗包早于服务器 HTTP 响应 / TLS ServerHello 才算阻断成功。</li>
                                     <li><b>无法判定</b>：抓包为单边/缺握手时，无法确认阻断是否生效，不会误判为「未阻断」。</li>
                                 </ul>
                             </div>
@@ -831,6 +838,7 @@
         add('limit', PAGE_SIZE);
         add('offset', Math.max(0, Number(offset) || 0));
         add('scan', el('scanEnabled').checked ? '1' : '0');
+        add('web_scan_protection', el('webScanProtection').checked ? '1' : '0');
         add('scan_window_ms', el('scanWindowMs').value);
         add('scan_dport_threshold', el('scanDport').value);
         add('scan_syn_threshold', el('scanSyn').value);

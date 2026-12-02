@@ -50,6 +50,9 @@ pub struct AnalyzeOptions {
     pub offset: usize,
     /// 是否启用 NPatch V1 扫描检测
     pub scan_enabled: bool,
+    /// 是否启用 Web 扫描防护语义：HTTP/HTTPS 业务等待首个请求（HTTP request /
+    /// TLS ClientHello）后再按「服务器响应是否早于阻断报文」判定。
+    pub web_scan_protection: bool,
     /// 扫描检测阈值
     pub scan: ScanConfig,
     /// 同一五元组的空闲切分阈值（微秒）；0 = 不按空闲切分
@@ -67,6 +70,7 @@ impl Default for AnalyzeOptions {
             limit: DEFAULT_LIMIT,
             offset: 0,
             scan_enabled: true,
+            web_scan_protection: false,
             scan: ScanConfig::default(),
             idle_timeout_us: 0,
         }
@@ -585,6 +589,7 @@ pub(crate) fn run_sessions(
     let session_config = SessionConfig {
         verify_mode: options.verify_mode,
         idle_timeout_us: options.idle_timeout_us,
+        web_scan_protection: options.web_scan_protection,
         capture_packet_indices,
     };
     let (sessions, stats) = build_sessions(&parsed.infos, &session_config, &scanner_index);
@@ -1477,11 +1482,69 @@ mod tests {
         );
     }
 
+    fn leak_scenario(push_before_reset: bool, with_reset: bool) -> Vec<(u64, Vec<u8>)> {
+        let mut packets = handshake_packets();
+        packets.push((
+            1_000_300,
+            build_frame(
+                CLIENT,
+                SERVER,
+                CLIENT_PORT,
+                80,
+                101,
+                501,
+                PSH | ACK,
+                229,
+                64,
+                0,
+                b"GET / HTTP/1.1\r\n\r\n",
+            ),
+        ));
+        let push = build_frame(
+            SERVER,
+            CLIENT,
+            80,
+            CLIENT_PORT,
+            501,
+            101,
+            PSH | ACK,
+            229,
+            64,
+            0,
+            b"HTTP/1.1 200 OK\r\n\r\n",
+        );
+        let reset = build_frame(
+            SERVER,
+            CLIENT,
+            80,
+            CLIENT_PORT,
+            501,
+            101,
+            RST,
+            888,
+            60,
+            0,
+            &[],
+        );
+        if push_before_reset {
+            packets.push((1_000_400, push));
+            if with_reset {
+                packets.push((1_000_500, reset));
+            }
+        } else {
+            if with_reset {
+                packets.push((1_000_400, reset));
+            }
+            packets.push((1_000_500, push));
+        }
+        packets
+    }
+
     #[test]
-    fn leak_mode_detects_server_data_after_reset() {
-        let leaked = blocking_scenario(true, false, true);
-        let no_leak = blocking_scenario(true, false, false);
-        let no_reset = blocking_scenario(false, false, true);
+    fn leak_mode_detects_server_push_before_reset() {
+        let leaked = leak_scenario(true, true);
+        let no_leak = leak_scenario(false, true);
+        let no_reset = leak_scenario(true, false);
 
         let bytes = build_pcap(&leaked);
         let mut options = AnalyzeOptions::default();
@@ -1499,6 +1562,90 @@ mod tests {
         let verification = report.verification.expect("应有验证报告");
         assert_eq!(verification.not_applicable, 1);
         assert!(verification.entries.is_empty());
+    }
+
+    fn web_scan_scenario(response_before_reset: bool) -> Vec<(u64, Vec<u8>)> {
+        let mut packets = handshake_packets();
+        packets.push((
+            1_000_300,
+            build_frame(
+                CLIENT,
+                SERVER,
+                CLIENT_PORT,
+                80,
+                101,
+                501,
+                PSH | ACK,
+                229,
+                64,
+                0,
+                b"GET /wp-admin HTTP/1.1\r\nHost: x\r\n\r\n",
+            ),
+        ));
+        let response = build_frame(
+            SERVER,
+            CLIENT,
+            80,
+            CLIENT_PORT,
+            501,
+            101,
+            PSH | ACK,
+            229,
+            64,
+            0,
+            b"HTTP/1.1 200 OK\r\n\r\n",
+        );
+        let reset = build_frame(
+            SERVER,
+            CLIENT,
+            80,
+            CLIENT_PORT,
+            501,
+            101,
+            RST,
+            888,
+            60,
+            0,
+            &[],
+        );
+        if response_before_reset {
+            packets.push((1_000_400, response));
+            packets.push((1_000_500, reset));
+        } else {
+            packets.push((1_000_400, reset));
+            packets.push((1_000_500, response));
+        }
+        packets
+    }
+
+    #[test]
+    fn web_scan_protection_waits_for_request_and_compares_response_order() {
+        let blocked = web_scan_scenario(false);
+        let leaked = web_scan_scenario(true);
+        let bytes = build_pcap(&blocked);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::ReflectSyn);
+        options.web_scan_protection = true;
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.entries[0].status, "blocked");
+        assert!(verification.entries[0].reason.contains("Web 扫描防护"));
+
+        let bytes = build_pcap(&leaked);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.entries[0].status, "not_blocked");
+        assert!(verification.entries[0]
+            .reason
+            .contains("服务器响应数据先于阻断报文"));
+
+        // 未开启 Web 扫描防护时，默认 reflect_syn 不会把握手后的 RST 当成 SYN 阶段命中
+        let bytes = build_pcap(&blocked);
+        let mut options = AnalyzeOptions::default();
+        options.verify_mode = Some(BlockingMode::ReflectSyn);
+        let report = analyze_bytes(&bytes, &options).expect("分析失败");
+        let verification = report.verification.expect("应有验证报告");
+        assert_eq!(verification.entries[0].status, "not_blocked");
     }
 
     #[test]

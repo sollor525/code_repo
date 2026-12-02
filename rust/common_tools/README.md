@@ -13,7 +13,7 @@
 | 📦 报文分析 | 解析 Hex 报文，逐层拆出以太网 / IP / TCP·UDP·ICMP 头部，并可导出 PCAP |
 | 🧪 PCAP 生成 | 多协议流量：TCP（SYN/握手/挥手/RST）、HTTP、ICMP、UDP、FTP、SSH、MySQL；IPv4/IPv6、VLAN/QinQ、按 MTU 分段/分片、载荷自动填充；生成前校验范围、MTU、URI/内容与总字节预算 |
 | 🩹 PCAP 修改 | 按五元组过滤并方向感知地改写 IP/MAC，自动重算 IPv4/TCP/UDP 校验和，保留原 PCAP 帧 |
-| 🔬 PCAP 流分析 | 解析 TCP/UDP/ICMP 会话、TCP 序列质量、抓包/镜像完整性、NPatch V1 扫描检测、按「单向 client / 单向 server / 双向 / 反弹 × SYN / ACK / Hijack」组合的阻断验证、信息泄露检测与未阻断流导出；扫描命中时阻断验证只针对扫描源 IP；支持最多 500 MB 上传与分页；≤16 MiB 文件首次分析后返回 `cache_id`，翻页/切标签复用解析结果 |
+| 🔬 PCAP 流分析 | 解析 TCP/UDP/ICMP 会话、TCP 序列质量、抓包/镜像完整性、NPatch V1 扫描检测、按「单向 client / 单向 server / 双向 / 反弹 × SYN / ACK / Hijack」组合的阻断验证、信息泄露检测、Web 扫描防护（HTTP 请求 / TLS ClientHello 后按响应与阻断先后判定）与未阻断流导出；扫描命中时阻断验证只针对扫描源 IP；支持最多 500 MB 上传与分页；≤16 MiB 文件首次分析后返回 `cache_id`，翻页/切标签复用解析结果 |
 | 🔎 正则匹配 | 完整输入上单遍匹配与捕获组展示，匹配数上限 10,000，非法正则返回 400 |
 | 🔐 MD5 计算 | 文本 MD5 与文件字节 MD5（上传字节流式处理，最大 64 MiB）；不再暴露服务器任意文件路径 |
 | 🔁 字符串转换 | 八进制（`\000`）与 Unicode（`\u0000`）转义序列双向转换，自动识别格式 |
@@ -96,7 +96,7 @@ Host，并确保代理传递正确的 `Host`/`Origin`。
 ```bash
 cd src-tauri && cargo test --no-default-features   # 应用逻辑（156 个）
 cd ../genpcap && cargo test                        # 29 个
-cd ../pcapflow && cargo test                       # 103 单测 + 26 集成
+cd ../pcapflow && cargo test                       # 104 单测 + 26 集成
 ```
 
 ## API
