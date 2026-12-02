@@ -20,6 +20,28 @@
         .pf-hint { font-size: 0.7rem; color: var(--ink-faint); line-height: 1.5; }
         .pf-check { display: flex; align-items: flex-start; gap: 6px; font-size: 0.72rem; color: var(--text-secondary); line-height: 1.5; cursor: pointer; }
         .pf-check input { margin-top: 2px; flex: 0 0 auto; }
+        .pf-compact { gap: 8px; }
+        .pf-compact .form-label { font-size: 0.72rem; }
+        .pf-compact .form-select { min-width: 96px; }
+        .pf-details { border: 1px solid var(--line); border-radius: var(--r); background: var(--inset); }
+        .pf-details > summary {
+            display: flex; align-items: center; gap: 8px; padding: 8px 10px; cursor: pointer;
+            font-family: var(--font-display); font-size: 0.75rem; font-weight: 600; color: var(--ink-dim);
+            list-style: none;
+        }
+        .pf-details > summary::-webkit-details-marker { display: none; }
+        .pf-details > summary::before { content: '▸'; color: var(--ink-faint); font-size: 0.7rem; }
+        .pf-details[open] > summary::before { content: '▾'; }
+        .pf-details[open] > summary { border-bottom: 1px solid var(--line); }
+        .pf-details-body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+        .pf-details-badge {
+            margin-left: auto; padding: 1px 7px; border-radius: 100px; border: 1px solid var(--line-strong);
+            color: var(--ink-faint); font-family: var(--font-mono); font-size: 0.64rem; font-weight: 400;
+            white-space: nowrap;
+        }
+        .pf-details-badge.active { color: var(--cyan); border-color: rgba(79, 208, 224, 0.34); background: var(--cyan-soft); }
+        .pf-result-tools { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .pf-result-tools .form-select { width: auto; min-width: 120px; padding: 6px 28px 6px 9px; font-size: 0.74rem; }
         .pf-file-info { font-family: var(--font-mono); font-size: 0.74rem; color: var(--cyan); word-break: break-all; }
         .pf-tabs { flex: none; display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
         .pf-tab {
@@ -219,84 +241,80 @@
                                 </label>
                             </div>
 
-                            <div class="pf-opt-grid">
-                                <div class="form-group">
-                                    <label class="form-label">协议</label>
-                                    <select id="protocol" class="form-select">
-                                        <option value="">全部</option>
-                                        <option value="tcp">TCP</option>
-                                        <option value="udp">UDP</option>
-                                        <option value="icmp">ICMP</option>
-                                    </select>
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">排序字段</label>
-                                    <select id="sort" class="form-select" onchange="onSortChange()">
-                                        <option value="flow_id">流 ID</option>
-                                        <option value="packet_count" selected>报文数</option>
-                                        <option value="byte_count">字节数</option>
-                                        <option value="duration">持续时间</option>
-                                        <option value="first_packet_time">首包时间</option>
-                                        <option value="state">状态</option>
-                                        <option value="src_ip">客户端 IP</option>
-                                        <option value="dst_port">服务端口</option>
-                                    </select>
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">源 IP</label>
-                                    <input type="text" id="srcIp" class="form-input" placeholder="如 10.0.0.1">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">目的 IP</label>
-                                    <input type="text" id="dstIp" class="form-input" placeholder="如 10.0.0.2">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">源端口</label>
-                                    <input type="number" id="srcPort" class="form-input" min="0" max="65535" placeholder="任意">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">目的端口</label>
-                                    <input type="number" id="dstPort" class="form-input" min="0" max="65535" placeholder="任意">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">最小报文数</label>
-                                    <input type="number" id="minPackets" class="form-input" min="0" placeholder="任意">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">最大报文数</label>
-                                    <input type="number" id="maxPackets" class="form-input" min="0" placeholder="任意">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">最小字节数</label>
-                                    <input type="number" id="minBytes" class="form-input" min="0" placeholder="任意">
-                                </div>
-                                <div class="form-group">
-                                    <label class="form-label">最大字节数</label>
-                                    <input type="number" id="maxBytes" class="form-input" min="0" placeholder="任意">
-                                </div>
+                            <div class="pf-row pf-compact">
+                                <label class="form-label" for="protocol" style="margin:0;">协议</label>
+                                <select id="protocol" class="form-select">
+                                    <option value="">全部</option>
+                                    <option value="tcp">TCP</option>
+                                    <option value="udp">UDP</option>
+                                    <option value="icmp">ICMP</option>
+                                </select>
+                                <label class="pf-check" style="margin:0 0 0 4px;">
+                                    <input type="checkbox" id="scanEnabled" checked>
+                                    <span>启用扫描检测</span>
+                                </label>
+                                <span class="badge badge-info" id="scanSettingsBadge">默认阈值</span>
                             </div>
 
-                            <div class="checkbox-group" style="margin: 2px 0;">
-                                <div class="checkbox-item"><input type="checkbox" id="desc" checked><label for="desc">降序</label></div>
-                                <div class="checkbox-item"><input type="checkbox" id="completeOnly"><label for="completeOnly">仅完整三次握手</label></div>
-                                <div class="checkbox-item"><input type="checkbox" id="oneWayOnly"><label for="oneWayOnly">仅单边流</label></div>
-                                <div class="checkbox-item"><input type="checkbox" id="mirrorOnly"><label for="mirrorOnly">仅镜像疑似不完整</label></div>
-                                <div class="checkbox-item"><input type="checkbox" id="scannedOnly"><label for="scannedOnly">仅扫描相关会话</label></div>
-                                <div class="checkbox-item"><input type="checkbox" id="verboseCsv"><label for="verboseCsv">CSV 详细列</label></div>
-                            </div>
-
-                            <div class="form-group">
-                                <label class="form-label">会话切分空闲超时 (ms)</label>
-                                <input type="number" id="idleTimeoutMs" class="form-input" min="0" placeholder="留空 / 0 = 不按空闲切分（与 Wireshark tcp.stream 一致）">
-                                <div class="pf-hint">大于 0 时，同一五元组空闲超过该时长会切分为新会话；默认 0（不按空闲切分）。</div>
-                            </div>
-
-                            <details class="help" style="margin-top: 2px;" open>
-                                <summary>扫描检测（NPatch V1，默认阈值取自现网配置）</summary>
-                                <div class="help-body">
-                                    <div class="checkbox-group" style="margin-bottom: 6px;">
-                                        <div class="checkbox-item"><input type="checkbox" id="scanEnabled" checked><label for="scanEnabled">启用扫描检测</label></div>
+                            <details class="pf-details" id="advancedFilterDetails">
+                                <summary><span>高级筛选</span><span class="pf-details-badge" id="advancedFilterBadge">未启用</span></summary>
+                                <div class="pf-details-body">
+                                    <div class="pf-opt-grid">
+                                        <div class="form-group">
+                                            <label class="form-label">源 IP</label>
+                                            <input type="text" id="srcIp" class="form-input" placeholder="如 10.0.0.1">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">目的 IP</label>
+                                            <input type="text" id="dstIp" class="form-input" placeholder="如 10.0.0.2">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">源端口</label>
+                                            <input type="number" id="srcPort" class="form-input" min="0" max="65535" placeholder="任意">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">目的端口</label>
+                                            <input type="number" id="dstPort" class="form-input" min="0" max="65535" placeholder="任意">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">最小报文数</label>
+                                            <input type="number" id="minPackets" class="form-input" min="0" placeholder="任意">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">最大报文数</label>
+                                            <input type="number" id="maxPackets" class="form-input" min="0" placeholder="任意">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">最小字节数</label>
+                                            <input type="number" id="minBytes" class="form-input" min="0" placeholder="任意">
+                                        </div>
+                                        <div class="form-group">
+                                            <label class="form-label">最大字节数</label>
+                                            <input type="number" id="maxBytes" class="form-input" min="0" placeholder="任意">
+                                        </div>
                                     </div>
+                                    <div class="checkbox-group" style="margin: 2px 0;">
+                                        <div class="checkbox-item"><input type="checkbox" id="completeOnly"><label for="completeOnly">仅完整三次握手</label></div>
+                                        <div class="checkbox-item"><input type="checkbox" id="oneWayOnly"><label for="oneWayOnly">仅单边流</label></div>
+                                        <div class="checkbox-item"><input type="checkbox" id="mirrorOnly"><label for="mirrorOnly">仅镜像疑似不完整</label></div>
+                                        <div class="checkbox-item"><input type="checkbox" id="scannedOnly"><label for="scannedOnly">仅扫描相关会话</label></div>
+                                        <div class="checkbox-item"><input type="checkbox" id="verboseCsv"><label for="verboseCsv">CSV 详细列</label></div>
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label class="form-label">会话切分空闲超时 (ms)</label>
+                                        <input type="number" id="idleTimeoutMs" class="form-input" min="0" placeholder="留空 / 0 = 不按空闲切分（与 Wireshark tcp.stream 一致）">
+                                        <div class="pf-hint">大于 0 时，同一五元组空闲超过该时长会切分为新会话；默认 0（不按空闲切分）。</div>
+                                    </div>
+                                    <div class="pf-row">
+                                        <button class="btn btn-outline btn-small" id="clearFiltersBtn" onclick="clearAdvancedFilters()">清空高级筛选</button>
+                                        <span class="pf-hint">条件会在下次「开始分析」时生效。</span>
+                                    </div>
+                                </div>
+                            </details>
+
+                            <details class="pf-details" id="scanSettingsDetails">
+                                <summary><span>扫描检测阈值</span><span class="pf-details-badge" id="scanThresholdBadge">默认值</span></summary>
+                                <div class="pf-details-body">
                                     <div class="pf-opt-grid">
                                         <div class="form-group">
                                             <label class="form-label">判定窗口 (ms)</label>
@@ -326,6 +344,10 @@
                                             <label class="form-label">连接成功阈值</label>
                                             <input type="number" id="scanConnectOk" class="form-input" min="0" placeholder="3">
                                         </div>
+                                    </div>
+                                    <div class="pf-row">
+                                        <button class="btn btn-outline btn-small" id="resetScanBtn" onclick="resetScanDefaults()">恢复默认阈值</button>
+                                        <span class="pf-hint">留空使用现网默认值。</span>
                                     </div>
                                     <div class="pf-hint">V1 规则：① SYN 数达阈值且远多于 SYN-ACK；② 同一端口对 SYN 重传达阈值；③ 连接数达阈值但成功数很少。仅统计 IPv4 TCP SYN / SYN-ACK。</div>
                                 </div>
@@ -364,6 +386,24 @@
                         <h2 class="card-title">分析结果</h2>
                     </div>
                     <div class="pf-body">
+                        <div class="pf-result-tools">
+                            <span class="pf-hint">排序</span>
+                            <select id="sort" class="form-select" onchange="onSortChange()">
+                                <option value="flow_id">流 ID</option>
+                                <option value="packet_count" selected>报文数</option>
+                                <option value="byte_count">字节数</option>
+                                <option value="duration">持续时间</option>
+                                <option value="first_packet_time">首包时间</option>
+                                <option value="state">状态</option>
+                                <option value="src_ip">客户端 IP</option>
+                                <option value="dst_port">服务端口</option>
+                            </select>
+                            <label class="pf-check" style="margin:0;">
+                                <input type="checkbox" id="desc" checked>
+                                <span>降序</span>
+                            </label>
+                            <span class="pf-hint" id="resultFilterHint"></span>
+                        </div>
                         <div class="pf-tabs">
                             <button class="pf-tab active" data-tab="table" onclick="switchTab('table')">会话列表</button>
                             <button class="pf-tab" data-tab="capture" onclick="switchTab('capture')">抓包完整性</button>
@@ -818,6 +858,112 @@
         setStatus('已清空。');
     }
 
+    // ---------------------------------------------------------------- 折叠面板与筛选状态
+    const SCAN_DEFAULTS = {
+        scanWindowMs: '2000',
+        scanDport: '10',
+        scanSyn: '10',
+        scanSynD: '8',
+        scanReSyn: '15',
+        scanSession: '5',
+        scanConnectOk: '3'
+    };
+    const ADVANCED_TEXT_FIELDS = ['srcIp', 'dstIp', 'srcPort', 'dstPort', 'minPackets', 'maxPackets', 'minBytes', 'maxBytes', 'idleTimeoutMs'];
+    const ADVANCED_CHECK_FIELDS = ['completeOnly', 'oneWayOnly', 'mirrorOnly', 'scannedOnly'];
+
+    function advancedFilterCount() {
+        let count = 0;
+        ADVANCED_TEXT_FIELDS.forEach(id => {
+            const value = el(id) && el(id).value;
+            if (value !== null && value !== undefined && String(value).trim() !== '') count += 1;
+        });
+        ADVANCED_CHECK_FIELDS.forEach(id => {
+            if (el(id) && el(id).checked) count += 1;
+        });
+        return count;
+    }
+
+    function scanThresholdsCustom() {
+        return Object.keys(SCAN_DEFAULTS).some(id => {
+            const value = el(id) && String(el(id).value || '').trim();
+            return value !== '' && value !== SCAN_DEFAULTS[id];
+        });
+    }
+
+    function updateAdvancedFilterBadge() {
+        const count = advancedFilterCount();
+        const badge = el('advancedFilterBadge');
+        if (badge) {
+            badge.textContent = count ? '已启用 ' + count + ' 项' : '未启用';
+            badge.classList.toggle('active', count > 0);
+        }
+        const hint = el('resultFilterHint');
+        if (hint) {
+            const parts = [];
+            if (count) parts.push('筛选 ' + count + ' 项');
+            if (!el('scanEnabled').checked) parts.push('扫描检测关闭');
+            hint.textContent = parts.length ? '· ' + parts.join(' · ') : '';
+        }
+    }
+
+    function updateScanBadges() {
+        const enabled = el('scanEnabled').checked;
+        const custom = scanThresholdsCustom();
+        const settingsBadge = el('scanSettingsBadge');
+        if (settingsBadge) {
+            settingsBadge.textContent = enabled ? (custom ? '已开启 · 自定义阈值' : '已开启 · 默认阈值') : '已关闭';
+            settingsBadge.className = 'badge ' + (enabled ? 'badge-info' : 'badge-warn');
+        }
+        const thresholdBadge = el('scanThresholdBadge');
+        if (thresholdBadge) {
+            thresholdBadge.textContent = custom ? '自定义' : '默认值';
+            thresholdBadge.classList.toggle('active', custom);
+        }
+    }
+
+    function clearAdvancedFilters() {
+        ADVANCED_TEXT_FIELDS.forEach(id => { if (el(id)) el(id).value = ''; });
+        ADVANCED_CHECK_FIELDS.forEach(id => { if (el(id)) el(id).checked = false; });
+        updateAdvancedFilterBadge();
+        setStatus('已清空高级筛选；点击「开始分析」重新分析。');
+    }
+
+    function resetScanDefaults() {
+        Object.keys(SCAN_DEFAULTS).forEach(id => { if (el(id)) el(id).value = ''; });
+        updateScanBadges();
+        setStatus('已恢复默认扫描阈值（留空即使用现网默认值）。');
+    }
+
+    function bindDetailsState(id, storageKey) {
+        const details = el(id);
+        if (!details) return;
+        const saved = localStorage.getItem(storageKey);
+        details.open = saved === '1';       // 首次访问默认折叠
+        details.addEventListener('toggle', () => {
+            localStorage.setItem(storageKey, details.open ? '1' : '0');
+        });
+    }
+
+    function bindFilterBadges() {
+        ADVANCED_TEXT_FIELDS.forEach(id => {
+            const node = el(id);
+            if (node) node.addEventListener('input', updateAdvancedFilterBadge);
+        });
+        ADVANCED_CHECK_FIELDS.forEach(id => {
+            const node = el(id);
+            if (node) node.addEventListener('change', updateAdvancedFilterBadge);
+        });
+        Object.keys(SCAN_DEFAULTS).forEach(id => {
+            const node = el(id);
+            if (node) node.addEventListener('input', updateScanBadges);
+        });
+        el('scanEnabled').addEventListener('change', () => {
+            updateScanBadges();
+            updateAdvancedFilterBadge();
+        });
+        el('verboseCsv').addEventListener('change', updateAdvancedFilterBadge);
+    }
+
     // ---------------------------------------------------------------- 请求
     function buildQuery(pane, offset) {
         const params = new URLSearchParams();
@@ -1053,7 +1199,14 @@
             applyWarnings();
             updateExportButton();
             updatePager();
-            if (newAnalysis) return baseStatusText(data, snapshotName);
+            if (newAnalysis) {
+                if (sessionPage.total === 0 && advancedFilterCount() > 0) {
+                    el('advancedFilterDetails').open = true;
+                    return baseStatusText(data, snapshotName) + ' · 当前有 ' + advancedFilterCount() +
+                        ' 个高级筛选条件，已自动展开（可能过滤掉了全部会话）。';
+                }
+                return baseStatusText(data, snapshotName);
+            }
             return '会话列表第 ' + sessionPage.page + ' / ' + sessionPage.page_count +
                 ' 页已更新（命中 ' + sessionPage.total + ' 条）。';
         }
@@ -1566,6 +1719,12 @@
     async function doAnalyze(preserveTab = false) {
         await performAnalysis({ pane: 'table', offset: 0, newAnalysis: true, preserveTab });
     }
+
+    bindDetailsState('advancedFilterDetails', 'pf_advanced_open');
+    bindDetailsState('scanSettingsDetails', 'pf_scan_thresholds_open');
+    bindFilterBadges();
+    updateAdvancedFilterBadge();
+    updateScanBadges();
 
     resetResultView();
     switchTab('table');
