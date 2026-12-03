@@ -71,7 +71,8 @@
   `not_blocked`。`leak` 模式不支持导出 PCAP。
 
 响应包含 `file`、`summary`、`sessions`（当前页）、`scan`、可选 `verification`、
-`blocking_latencies`（NPatch 阻断报文相对触发报文 >1ms 的异常，最多 1000 条）、
+`blocking_latencies`（NPatch 阻断报文相对触发报文 >1ms 的异常，最多 1000 条；
+对 client 的阻断以客户端 SYN/握手 ACK/请求为触发，对 server 的阻断以服务器 SYN-ACK/响应为触发）、
 `blocking_latency_count`、`matched_sessions`、`returned_sessions`、`page/page_count/page_size`、
 `json_text`、`csv_text`、`warnings`、`cache_id`。`export` 返回 `filename/path/size/scanner_only/total/
 blocked/not_blocked/unknown/exported_packets/linktype`。

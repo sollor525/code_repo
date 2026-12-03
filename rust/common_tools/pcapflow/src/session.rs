@@ -183,6 +183,7 @@ pub struct SessionBlockLatency {
     pub trigger_payload_len: u32,
     pub trigger_to_client: bool,
     /// NPatch 阻断报文（窗口 888 + IP-ID 签名）
+    pub block_to_client: bool,
     pub block_frame_index: u64,
     pub block_timestamp: u64,
     pub block_timestamp_text: String,
@@ -209,8 +210,7 @@ pub struct SessionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking: Option<SessionBlocking>,
     /// NPatch 阻断报文与触发报文的时延异常（>1ms）
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_latency: Option<SessionBlockLatency>,
+    pub block_latencies: Vec<SessionBlockLatency>,
     /// 首个报文在原始 PCAP 中的帧序号（用于与 Wireshark tcp.stream 对齐校验）
     #[serde(skip)]
     pub first_frame_index: u64,
@@ -299,7 +299,7 @@ pub struct SessionRecord {
     pub scan_rules: u16,
     pub blocking: Option<Box<BlockingRecord>>,
     /// NPatch 阻断报文相对触发报文的时延异常（>1ms）
-    pub block_latency: Option<Box<BlockLatencyRecord>>,
+    pub block_latencies: Box<[BlockLatencyRecord]>,
     pub handshake_duration_us: u32,
     pub established_ts: u64,
     pub close_duration_us: u32,
@@ -348,6 +348,7 @@ pub struct BlockLatencyRecord {
     pub trigger_flags: Option<u8>,
     pub trigger_payload_len: u32,
     pub trigger_to_client: bool,
+    pub block_to_client: bool,
     pub block_frame_index: u32,
     pub block_timestamp: u64,
     pub block_flags: Option<u8>,
@@ -626,13 +627,16 @@ impl SessionRecord {
                 matched_payload_len: blocking.matched_payload_len.map(|value| value as u32),
             })
         });
-        let block_latency = view.block_latency.as_ref().map(|latency| {
-            Box::new(BlockLatencyRecord {
+        let block_latencies: Box<[BlockLatencyRecord]> = view
+            .block_latencies
+            .iter()
+            .map(|latency| BlockLatencyRecord {
                 trigger_frame_index: latency.trigger_frame_index.min(u32::MAX as u64) as u32,
                 trigger_timestamp: latency.trigger_timestamp,
                 trigger_flags: latency.trigger_flags,
                 trigger_payload_len: latency.trigger_payload_len,
                 trigger_to_client: latency.trigger_to_client,
+                block_to_client: latency.block_to_client,
                 block_frame_index: latency.block_frame_index.min(u32::MAX as u64) as u32,
                 block_timestamp: latency.block_timestamp,
                 block_flags: latency.block_flags,
@@ -641,7 +645,8 @@ impl SessionRecord {
                 delay_us: latency.delay_us,
                 stage: block_latency_stage_code(&latency.stage),
             })
-        });
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let scan_rules = if view.scan.scanner {
             view.scan
                 .rules
@@ -707,7 +712,7 @@ impl SessionRecord {
             fragments: view.fragments,
             scan_rules,
             blocking,
-            block_latency,
+            block_latencies,
             handshake_duration_us,
             established_ts,
             close_duration_us,
@@ -934,9 +939,9 @@ impl SessionRecord {
                 matched_payload_len: blocking.matched_payload_len.map(|value| value as usize),
             }
         });
-        let block_latency = self
-            .block_latency
-            .as_ref()
+        let block_latencies: Vec<SessionBlockLatency> = self
+            .block_latencies
+            .iter()
             .map(|latency| SessionBlockLatency {
                 trigger_frame_index: latency.trigger_frame_index as u64,
                 trigger_timestamp: latency.trigger_timestamp,
@@ -948,6 +953,7 @@ impl SessionRecord {
                     .unwrap_or_default(),
                 trigger_payload_len: latency.trigger_payload_len,
                 trigger_to_client: latency.trigger_to_client,
+                block_to_client: latency.block_to_client,
                 block_frame_index: latency.block_frame_index as u64,
                 block_timestamp: latency.block_timestamp,
                 block_timestamp_text: format_timestamp(Some(latency.block_timestamp)),
@@ -960,11 +966,12 @@ impl SessionRecord {
                 block_ip_id: latency.block_ip_id,
                 delay_us: latency.delay_us,
                 stage: block_latency_stage_name(latency.stage).to_string(),
-            });
+            })
+            .collect();
         SessionView {
             session_id: self.session_id,
             first_frame_index: self.first_frame_index,
-            block_latency,
+            block_latencies,
             legacy: crate::report::JsonStream {
                 flow_id,
                 five_tuple,
@@ -1467,24 +1474,28 @@ fn split_tcp_sessions(
 /// 检测 NPatch 阻断报文相对触发报文的时延（>1ms）。
 ///
 /// NPatch 注入报文特征：TCP 窗口为 888（或整数倍）且 IPv4 identification 为
-/// 0x6688 / 0x8866。触发报文按阻断阶段取：
-/// - 握手完成前：首个客户端 SYN；
-/// - 客户端已发请求：首个客户端负载（Web 扫描防护 / Hijack）；
-/// - 否则：完成三次握手的客户端 ACK。
-fn detect_npatch_block_latency(
+/// 0x6688 / 0x8866。触发报文按阻断报文的目的端区分：
+/// - 发往客户端（反弹 / 单向 client）：SYN 阶段取首个客户端 SYN，ACK 阶段取
+///   握手 ACK，Web/Hijack 取首个客户端负载；
+/// - 发往服务器（单向 server）：取首个服务器响应/SYN-ACK，而不是客户端报文。
+/// 双向阻断会分别对客户端、服务器方向的阻断报文各生成一条记录。
+fn detect_npatch_block_latencies(
     packets: &[&PacketInfo],
     client_ip: IpAddr,
     client_port: u16,
-) -> Option<SessionBlockLatency> {
+) -> Vec<SessionBlockLatency> {
+    let mut out = Vec::new();
     let mut seen_syn = false;
     let mut seen_syn_ack = false;
-    let mut seen_client_ack = false;
     let mut handshake_complete = false;
     let mut client_isn: Option<u32> = None;
     let mut server_isn: Option<u32> = None;
     let mut first_syn: Option<&PacketInfo> = None;
     let mut handshake_ack: Option<&PacketInfo> = None;
     let mut first_client_data: Option<&PacketInfo> = None;
+    let mut first_server_synack: Option<&PacketInfo> = None;
+    let mut first_server_packet: Option<&PacketInfo> = None;
+    let mut first_server_data: Option<&PacketInfo> = None;
 
     for &packet in packets {
         let flags = TcpFlags::from_byte(tcp_flags(packet));
@@ -1497,25 +1508,27 @@ fn detect_npatch_block_latency(
             win888 && is_npatch_hijack_ip_id(packet.ip_id) && (flags.rst || is_hijack);
 
         if npatch_block {
-            let trigger = if !handshake_complete {
-                first_syn
-            } else if first_client_data.is_some() {
-                first_client_data
+            let (trigger, stage) = if to_client {
+                if !handshake_complete {
+                    (first_syn, "syn")
+                } else if let Some(data) = first_client_data {
+                    (Some(data), "hijack")
+                } else {
+                    (handshake_ack.or(first_syn), "ack")
+                }
+            } else if let Some(data) = first_server_data {
+                // 对 server 阻断以服务器响应/数据为触发报文。
+                (Some(data), "hijack")
+            } else if !handshake_complete {
+                (first_server_synack.or(first_server_packet), "syn")
             } else {
-                handshake_ack.or(first_syn)
+                (first_server_packet.or(handshake_ack), "ack")
             };
             if let Some(trigger) = trigger {
                 if packet_order(packet) > packet_order(trigger) {
                     let delay_us = packet.timestamp.saturating_sub(trigger.timestamp);
                     if delay_us > 1_000 {
-                        let stage = if !handshake_complete {
-                            "syn"
-                        } else if first_client_data.is_some() {
-                            "hijack"
-                        } else {
-                            "ack"
-                        };
-                        return Some(SessionBlockLatency {
+                        out.push(SessionBlockLatency {
                             trigger_frame_index: trigger.frame_index,
                             trigger_timestamp: trigger.timestamp,
                             trigger_timestamp_text: format_timestamp(Some(trigger.timestamp)),
@@ -1527,6 +1540,7 @@ fn detect_npatch_block_latency(
                             trigger_payload_len: trigger.payload_len as u32,
                             trigger_to_client: trigger.dst_ip == client_ip
                                 && trigger.dst_port == client_port,
+                            block_to_client: to_client,
                             block_frame_index: packet.frame_index,
                             block_timestamp: packet.timestamp,
                             block_timestamp_text: format_timestamp(Some(packet.timestamp)),
@@ -1558,12 +1572,17 @@ fn detect_npatch_block_latency(
             if let Some(seq) = packet.tcp_seq {
                 server_isn = Some(seq);
             }
+            if first_server_synack.is_none() {
+                first_server_synack = Some(packet);
+            }
+            if first_server_packet.is_none() {
+                first_server_packet = Some(packet);
+            }
         } else if flags.ack && !flags.fin && !flags.rst && from_client {
             if let (Some(client_seq), Some(client_ack), Some(cisn), Some(sisn)) =
                 (packet.tcp_seq, packet.tcp_ack, client_isn, server_isn)
             {
                 if client_seq == cisn.wrapping_add(1) && client_ack == sisn.wrapping_add(1) {
-                    seen_client_ack = true;
                     handshake_complete = true;
                     if handshake_ack.is_none() {
                         handshake_ack = Some(packet);
@@ -1571,14 +1590,24 @@ fn detect_npatch_block_latency(
                 }
             }
         }
+        if to_client && first_server_packet.is_none() {
+            first_server_packet = Some(packet);
+        }
         if packet.payload_len > 0 && !flags.rst && from_client && first_client_data.is_none() {
             first_client_data = Some(packet);
         }
-        let _ = (seen_syn, seen_syn_ack, seen_client_ack, to_client);
+        if to_client
+            && packet.payload_len > 0
+            && !flags.rst
+            && !win888
+            && first_server_data.is_none()
+        {
+            first_server_data = Some(packet);
+        }
     }
-    None
+    let _ = (seen_syn, seen_syn_ack);
+    out
 }
-
 /// 把一个 TCP 会话的报文索引转换成视图
 fn analyze_tcp_session(
     session_id: u32,
@@ -2106,12 +2135,12 @@ fn analyze_tcp_session(
             config.web_scan_protection && is_web_service_port(server_port),
         )
     });
-    let block_latency = detect_npatch_block_latency(&refs, client_ip, client_port);
+    let block_latencies = detect_npatch_block_latencies(&refs, client_ip, client_port);
 
     SessionView {
         session_id,
         first_frame_index: refs.first().map(|packet| packet.frame_index).unwrap_or(0),
-        block_latency,
+        block_latencies,
         legacy: crate::report::JsonStream {
             flow_id,
             five_tuple,
@@ -2917,7 +2946,7 @@ fn analyze_other_session(
     SessionView {
         session_id,
         first_frame_index: refs.first().map(|packet| packet.frame_index).unwrap_or(0),
-        block_latency: None,
+        block_latencies: Vec::new(),
         legacy: crate::report::JsonStream {
             flow_id: flow_key.to_string(),
             five_tuple,

@@ -190,6 +190,7 @@ pub struct BlockingLatencyEntry {
     pub trigger_flags_text: String,
     pub trigger_payload_len: u32,
     pub trigger_to_client: bool,
+    pub block_to_client: bool,
     pub block_frame_index: u64,
     pub block_timestamp: u64,
     pub block_timestamp_text: String,
@@ -787,40 +788,46 @@ fn render_analysis(
     let mut blocking_latencies: Vec<BlockingLatencyEntry> = sessions
         .iter()
         .filter(|session| options.filter.matches_record(session))
-        .filter_map(|session| {
-            let latency = session.block_latency.as_ref()?;
-            Some(BlockingLatencyEntry {
-                session_id: session.session_id,
-                flow_id: format!(
-                    "{}:{} -> {}:{} (TCP)",
-                    session.client_ip, session.client_port, session.server_ip, session.server_port
-                ),
-                stage: match latency.stage {
-                    0 => "syn".to_string(),
-                    1 => "ack".to_string(),
-                    2 => "hijack".to_string(),
-                    _ => "unknown".to_string(),
-                },
-                trigger_frame_index: latency.trigger_frame_index as u64,
-                trigger_timestamp: latency.trigger_timestamp,
-                trigger_timestamp_text: format_timestamp(Some(latency.trigger_timestamp)),
-                trigger_flags_text: latency
-                    .trigger_flags
-                    .map(crate::types::packet::describe_tcp_flags)
-                    .unwrap_or_default(),
-                trigger_payload_len: latency.trigger_payload_len,
-                trigger_to_client: latency.trigger_to_client,
-                block_frame_index: latency.block_frame_index as u64,
-                block_timestamp: latency.block_timestamp,
-                block_timestamp_text: format_timestamp(Some(latency.block_timestamp)),
-                block_flags_text: latency
-                    .block_flags
-                    .map(crate::types::packet::describe_tcp_flags)
-                    .unwrap_or_default(),
-                block_window: latency.block_window,
-                block_ip_id: latency.block_ip_id,
-                delay_us: latency.delay_us,
-            })
+        .flat_map(|session| {
+            session
+                .block_latencies
+                .iter()
+                .map(move |latency| BlockingLatencyEntry {
+                    session_id: session.session_id,
+                    flow_id: format!(
+                        "{}:{} -> {}:{} (TCP)",
+                        session.client_ip,
+                        session.client_port,
+                        session.server_ip,
+                        session.server_port
+                    ),
+                    stage: match latency.stage {
+                        0 => "syn".to_string(),
+                        1 => "ack".to_string(),
+                        2 => "hijack".to_string(),
+                        _ => "unknown".to_string(),
+                    },
+                    trigger_frame_index: latency.trigger_frame_index as u64,
+                    trigger_timestamp: latency.trigger_timestamp,
+                    trigger_timestamp_text: format_timestamp(Some(latency.trigger_timestamp)),
+                    trigger_flags_text: latency
+                        .trigger_flags
+                        .map(crate::types::packet::describe_tcp_flags)
+                        .unwrap_or_default(),
+                    trigger_payload_len: latency.trigger_payload_len,
+                    trigger_to_client: latency.trigger_to_client,
+                    block_to_client: latency.block_to_client,
+                    block_frame_index: latency.block_frame_index as u64,
+                    block_timestamp: latency.block_timestamp,
+                    block_timestamp_text: format_timestamp(Some(latency.block_timestamp)),
+                    block_flags_text: latency
+                        .block_flags
+                        .map(crate::types::packet::describe_tcp_flags)
+                        .unwrap_or_default(),
+                    block_window: latency.block_window,
+                    block_ip_id: latency.block_ip_id,
+                    delay_us: latency.delay_us,
+                })
         })
         .collect();
     let blocking_latency_count = blocking_latencies.len();
@@ -1869,7 +1876,51 @@ mod tests {
         assert_eq!(latency.block_window, 888);
         assert_eq!(latency.block_ip_id, 0x8866);
         assert_eq!(latency.stage, "ack");
+        assert!(latency.block_to_client);
         assert!(latency.trigger_timestamp < latency.block_timestamp);
+
+        // 对 server 阻断：触发报文应取服务器响应，而不是客户端 SYN/ACK。
+        let mut server_blocked = handshake_packets();
+        server_blocked.push((
+            1_001_000,
+            build_frame(
+                SERVER,
+                CLIENT,
+                80,
+                CLIENT_PORT,
+                501,
+                101,
+                PSH | ACK,
+                229,
+                64,
+                0,
+                b"HTTP/1.1 200 OK\r\n\r\n",
+            ),
+        ));
+        server_blocked.push((
+            1_005_000,
+            build_frame(
+                CLIENT,
+                SERVER,
+                CLIENT_PORT,
+                80,
+                101,
+                502,
+                RST,
+                888,
+                64,
+                0x8866,
+                &[],
+            ),
+        ));
+        let bytes = build_pcap(&server_blocked);
+        let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
+        assert_eq!(report.blocking_latency_count, 1);
+        let latency = &report.blocking_latencies[0];
+        assert!(!latency.block_to_client);
+        assert_eq!(latency.trigger_frame_index, 3);
+        assert_eq!(latency.stage, "hijack");
+        assert!(latency.delay_us > 1_000);
 
         let mut fast = handshake_packets();
         fast.push((

@@ -71,7 +71,9 @@
   （对齐 Wireshark `tcp.acked_unseen` 的意图）。
 - 双向五元组归并、三次握手 / 四次挥手 / RST 状态机、流统计（原 `StreamManager` 仍保留，
   供旧集成测试与底层复用；新的会话视图在 `session.rs` 中独立实现）。
-- NPatch 方向+阶段阻断验证（12 种组合）、信息泄露检测、阻断时延异常（IP-ID+窗口888，>1ms）与未阻断会话导出。
+- NPatch 方向+阶段阻断验证（12 种组合）、信息泄露检测、阻断时延异常（IP-ID+窗口888，>1ms；
+  对 client 用客户端 SYN/握手 ACK/请求作为触发，对 server 用服务器 SYN-ACK/响应作为触发）
+  与未阻断会话导出。
 
 ## 与 Wireshark 的已知边界
 
