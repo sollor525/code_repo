@@ -30,6 +30,8 @@ use crate::types::PacketInfo;
 pub const DEFAULT_LIMIT: usize = 200;
 /// 单页上限的硬上限
 pub const MAX_LIMIT: usize = 5000;
+/// 阻断时延异常最多返回条数
+pub const MAX_LATENCY_ENTRIES: usize = 1000;
 
 /// 分析选项
 #[derive(Debug, Clone)]
@@ -175,6 +177,28 @@ pub struct VerificationEntry {
     pub mirror_incomplete: bool,
 }
 
+/// NPatch 阻断报文时延异常（>1ms）
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockingLatencyEntry {
+    pub session_id: u32,
+    pub flow_id: String,
+    /// syn / ack / hijack
+    pub stage: String,
+    pub trigger_frame_index: u64,
+    pub trigger_timestamp: u64,
+    pub trigger_timestamp_text: String,
+    pub trigger_flags_text: String,
+    pub trigger_payload_len: u32,
+    pub trigger_to_client: bool,
+    pub block_frame_index: u64,
+    pub block_timestamp: u64,
+    pub block_timestamp_text: String,
+    pub block_flags_text: String,
+    pub block_window: u16,
+    pub block_ip_id: u16,
+    pub delay_us: u64,
+}
+
 /// NPatch 阻断验证报告
 #[derive(Debug, Clone, Serialize)]
 pub struct VerificationReport {
@@ -232,6 +256,10 @@ pub struct AnalysisReport {
     pub scan: ScanReport,
     /// 阻断验证报告（未指定 verify_mode 时为 None）
     pub verification: Option<VerificationReport>,
+    /// NPatch 阻断报文与触发报文的时延异常（>1ms），最多返回 1000 条
+    pub blocking_latencies: Vec<BlockingLatencyEntry>,
+    /// 时延异常总数（可能大于返回条数）
+    pub blocking_latency_count: usize,
     pub warnings: Vec<String>,
 }
 
@@ -756,6 +784,54 @@ fn render_analysis(
         )
     });
 
+    let mut blocking_latencies: Vec<BlockingLatencyEntry> = sessions
+        .iter()
+        .filter(|session| options.filter.matches_record(session))
+        .filter_map(|session| {
+            let latency = session.block_latency.as_ref()?;
+            Some(BlockingLatencyEntry {
+                session_id: session.session_id,
+                flow_id: format!(
+                    "{}:{} -> {}:{} (TCP)",
+                    session.client_ip, session.client_port, session.server_ip, session.server_port
+                ),
+                stage: match latency.stage {
+                    0 => "syn".to_string(),
+                    1 => "ack".to_string(),
+                    2 => "hijack".to_string(),
+                    _ => "unknown".to_string(),
+                },
+                trigger_frame_index: latency.trigger_frame_index as u64,
+                trigger_timestamp: latency.trigger_timestamp,
+                trigger_timestamp_text: format_timestamp(Some(latency.trigger_timestamp)),
+                trigger_flags_text: latency
+                    .trigger_flags
+                    .map(crate::types::packet::describe_tcp_flags)
+                    .unwrap_or_default(),
+                trigger_payload_len: latency.trigger_payload_len,
+                trigger_to_client: latency.trigger_to_client,
+                block_frame_index: latency.block_frame_index as u64,
+                block_timestamp: latency.block_timestamp,
+                block_timestamp_text: format_timestamp(Some(latency.block_timestamp)),
+                block_flags_text: latency
+                    .block_flags
+                    .map(crate::types::packet::describe_tcp_flags)
+                    .unwrap_or_default(),
+                block_window: latency.block_window,
+                block_ip_id: latency.block_ip_id,
+                delay_us: latency.delay_us,
+            })
+        })
+        .collect();
+    let blocking_latency_count = blocking_latencies.len();
+    if blocking_latency_count > MAX_LATENCY_ENTRIES {
+        blocking_latencies.truncate(MAX_LATENCY_ENTRIES);
+        warnings.push(format!(
+            "阻断时延异常共 {} 条，页面仅返回前 {} 条。",
+            blocking_latency_count, MAX_LATENCY_ENTRIES
+        ));
+    }
+
     let mut summary = AnalysisSummary {
         raw_packets: parsed.raw_packet_count,
         analyzed_packets: parsed.infos.len() as u64,
@@ -804,6 +880,8 @@ fn render_analysis(
         csv_text,
         scan: scan_report.clone(),
         verification,
+        blocking_latencies,
+        blocking_latency_count,
         warnings,
     }
 }
@@ -1762,6 +1840,57 @@ mod tests {
         assert_eq!(tcp.legacy.five_tuple.server_port, 80);
         assert!(tcp.capture.syn_seen);
         assert!(!report.scan.detected, "ICMP 内嵌报文不应参与扫描检测");
+    }
+
+    #[test]
+    fn npatch_block_latency_over_1ms_is_listed() {
+        let mut packets = handshake_packets();
+        packets.push((
+            1_003_000,
+            build_frame(
+                SERVER,
+                CLIENT,
+                80,
+                CLIENT_PORT,
+                501,
+                101,
+                RST,
+                888,
+                60,
+                0x8866,
+                &[],
+            ),
+        ));
+        let bytes = build_pcap(&packets);
+        let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
+        assert_eq!(report.blocking_latency_count, 1);
+        let latency = &report.blocking_latencies[0];
+        assert!(latency.delay_us > 1_000);
+        assert_eq!(latency.block_window, 888);
+        assert_eq!(latency.block_ip_id, 0x8866);
+        assert_eq!(latency.stage, "ack");
+        assert!(latency.trigger_timestamp < latency.block_timestamp);
+
+        let mut fast = handshake_packets();
+        fast.push((
+            1_000_300,
+            build_frame(
+                SERVER,
+                CLIENT,
+                80,
+                CLIENT_PORT,
+                501,
+                101,
+                RST,
+                888,
+                60,
+                0x8866,
+                &[],
+            ),
+        ));
+        let bytes = build_pcap(&fast);
+        let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
+        assert_eq!(report.blocking_latency_count, 0);
     }
 
     #[test]

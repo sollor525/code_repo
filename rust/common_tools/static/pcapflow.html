@@ -409,6 +409,7 @@
                             <button class="pf-tab" data-tab="capture" onclick="switchTab('capture')">抓包完整性</button>
                             <button class="pf-tab" data-tab="scan" onclick="switchTab('scan')">扫描检测</button>
                             <button class="pf-tab" data-tab="verify" onclick="switchTab('verify')">阻断验证</button>
+                            <button class="pf-tab" data-tab="latency" onclick="switchTab('latency')">阻断时延</button>
                             <button class="pf-tab" data-tab="json" onclick="switchTab('json')">JSON</button>
                             <button class="pf-tab" data-tab="csv" onclick="switchTab('csv')">CSV</button>
                         </div>
@@ -454,6 +455,16 @@
                                 </table>
                             </div>
                         </div>
+                        <div class="pf-pane" id="paneLatency">
+                            <div class="pf-table-wrap">
+                                <table class="seq-table" id="latencyTable">
+                                    <thead><tr>
+                                        <th>会话 ID / 流</th><th>阶段</th><th>触发报文</th><th>NPatch 阻断报文</th><th>时延</th>
+                                    </tr></thead>
+                                    <tbody><tr><td colspan="5" class="pf-hint">分析后显示 NPatch 阻断报文相对触发报文时延 &gt;1ms 的会话。</td></tr></tbody>
+                                </table>
+                            </div>
+                        </div>
                         <div class="pf-pane" id="paneJson"><pre class="pf-pre" id="jsonOut">—</pre></div>
                         <div class="pf-pane" id="paneCsv"><pre class="pf-pre" id="csvOut">—</pre></div>
                         <div class="pf-warn" id="warnings"></div>
@@ -479,6 +490,7 @@
                                     <li><b>镜像不完整</b>：参考 Wireshark，仅当存在序列缺口、ACKed-unseen（ACK 确认了未捕获数据）或 IP 分片缺失时判定；SYN-only（主机不存在）、SYN+RST（端口关闭）、midstream 抓包本身不当作丢包。</li>
                                     <li><b>抓包完整性独立筛选</b>：该页由服务端按 <code>mirror_incomplete=1</code> 单独筛选并独立分页，不会用「当前会话页没有丢包证据」推断整份抓包没有丢包证据。</li>
                                     <li><b>NPatch V1 扫描检测</b>：按 (sip,dip) 固定窗口统计 IPv4 TCP SYN/SYN-ACK，命中 SYN 扫描、重传型扫描或失败连接扫描策略。</li>
+                                    <li><b>阻断时延</b>：识别带 IP-ID（0x6688/0x8866）和窗口 888 特征的 NPatch 阻断报文，列出相对触发报文（SYN / 握手 ACK / 首个客户端请求）时延超过 1ms 的会话。</li>
                                 </ul>
                             </div>
                             <div>
@@ -528,6 +540,7 @@
     const DEFAULT_FLOW_HINT = '尚未分析。选择 / 拖入 PCAP 后点击「开始分析」。';
     const DEFAULT_CAPTURE_HINT = '分析后显示存在序列缺口、ACKed-unseen 或分片缺失的会话。';
     const DEFAULT_VERIFY_HINT = '选择验证模式并分析后显示。';
+    const DEFAULT_LATENCY_HINT = '分析后显示 NPatch 阻断报文相对触发报文时延 >1ms 的会话。';
 
     let fileBytes = null;
     let fileName = '';
@@ -566,6 +579,7 @@
         capture: '本页由服务端按 mirror_incomplete=1 单独筛选并独立分页，与「会话列表」当前页无关；单边 / 缺握手本身不判为丢包。',
         scan: '按 NPatch V1 算法判定扫描行为；阈值默认取自现网 startup-*.conf。',
         verify: '阻断状态区分「已阻断 / 未阻断 / 无法判定 / 不适用」；本页独立分页，翻页不会影响「会话列表」当前页。',
+        latency: '仅列出带 IP-ID + 窗口 888 签名的 NPatch 阻断报文，且距触发报文超过 1ms 的会话。',
         json: '「会话列表」当前页的会话 JSON（分页时只包含该页）。',
         csv: '「会话列表」当前页的会话 CSV，可直接复制到表格软件。'
     };
@@ -664,13 +678,13 @@
         document.querySelectorAll('.pf-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tab));
         const panes = {
             table: 'paneTable', capture: 'paneCapture', scan: 'paneScan',
-            verify: 'paneVerify', json: 'paneJson', csv: 'paneCsv'
+            verify: 'paneVerify', latency: 'paneLatency', json: 'paneJson', csv: 'paneCsv'
         };
         Object.entries(panes).forEach(([key, id]) => el(id).classList.toggle('active', key === tab));
         el('copyHint').textContent = TAB_HINTS[tab] || '';
         const labels = {
             table: '复制会话列表 (TSV)', capture: '复制抓包完整性', scan: '复制扫描报告',
-            verify: '复制验证报告', json: '复制 JSON', csv: '复制 CSV'
+            verify: '复制验证报告', latency: '复制阻断时延异常', json: '复制 JSON', csv: '复制 CSV'
         };
         el('copyBtn').textContent = labels[tab] || '复制当前内容';
         if (tab === 'json') el('jsonOut').textContent = sessionJsonText || '—';
@@ -729,6 +743,7 @@
         renderSessions();
         renderCapturePane();
         renderVerificationPane();
+        renderLatencyPane();
         renderScan(null);
     }
 
@@ -743,6 +758,7 @@
         el('flowTable').querySelector('tbody').innerHTML = '<tr><td colspan="6" class="pf-hint">正在分析…</td></tr>';
         el('captureTable').querySelector('tbody').innerHTML = '<tr><td colspan="5" class="pf-hint">正在分析…</td></tr>';
         el('verifyTable').querySelector('tbody').innerHTML = '<tr><td colspan="5" class="pf-hint">正在分析…</td></tr>';
+        el('latencyTable').querySelector('tbody').innerHTML = '<tr><td colspan="5" class="pf-hint">正在分析…</td></tr>';
         el('scanContent').innerHTML = '<div class="pf-hint">正在分析…</div>';
         el('meta').innerHTML = '';
         el('jsonOut').textContent = '—';
@@ -1190,6 +1206,7 @@
                 verifyPage = data.verification ? verifyPageState(data.verification) : null;
                 verifyOffset = verifyPage ? verifyPage.offset : 0;
                 renderVerificationPane();
+                renderLatencyPane();
             }
             renderMeta();
             renderScan(data.scan);
@@ -1270,6 +1287,9 @@
                 ? '未泄露 <b>' + (verification.blocked || 0) + '</b> / 信息泄露 <b>' + (verification.not_blocked || 0) + '</b>'
                 : '阻断 <b>' + (verification.blocked || 0) + '</b> / 未阻断 <b>' + (verification.not_blocked || 0) + '</b>');
             if (verification.unknown) meta.push('无法判定 <b>' + verification.unknown + '</b>');
+        }
+        if (reportData.blocking_latency_count) {
+            meta.push('阻断时延异常 <b class="accent">' + reportData.blocking_latency_count + '</b>');
         }
         meta.push('命中 <b>' + (reportData.matched_sessions || 0) + '</b>');
         meta.push('本页返回 <b>' + (reportData.returned_sessions || 0) + '</b>');
@@ -1483,6 +1503,51 @@
         }).join('');
     }
 
+    function renderLatencyPane() {
+        const body = el('latencyTable').querySelector('tbody');
+        if (!reportData) {
+            body.innerHTML = '<tr><td colspan="5" class="pf-hint">' + DEFAULT_LATENCY_HINT + '</td></tr>';
+            return;
+        }
+        const entries = Array.isArray(reportData.blocking_latencies) ? reportData.blocking_latencies : [];
+        if (entries.length === 0) {
+            body.innerHTML = '<tr><td colspan="5" class="pf-hint">未发现 NPatch 阻断报文相对触发报文时延 >1ms 的会话。</td></tr>';
+            return;
+        }
+        body.innerHTML = entries.map(entry => {
+            const stage = entry.stage === 'syn' ? 'SYN' : (entry.stage === 'ack' ? 'ACK' : 'Hijack/请求');
+            const trigger = '#' + entry.trigger_frame_index + ' · ' + esc(entry.trigger_timestamp_text) +
+                '<div class="pf-flow-sub">' + esc(entry.trigger_flags_text || '—') +
+                ' · 负载 ' + entry.trigger_payload_len + 'B</div>';
+            const block = '#' + entry.block_frame_index + ' · ' + esc(entry.block_timestamp_text) +
+                '<div class="pf-flow-sub">' + esc(entry.block_flags_text || '—') +
+                ' · 窗口=' + entry.block_window + ' · IP-ID=0x' +
+                Number(entry.block_ip_id).toString(16).toUpperCase().padStart(4, '0') + '</div>';
+            return '<tr>' +
+                '<td class="flow-id">#' + entry.session_id +
+                '<div class="pf-flow-sub">' + esc(shortFlowId(entry.flow_id)) + '</div></td>' +
+                '<td><span class="badge badge-warn">' + stage + '</span></td>' +
+                '<td>' + trigger + '</td>' +
+                '<td>' + block + '</td>' +
+                '<td class="mono">' + (Number(entry.delay_us) / 1000).toFixed(3) + ' ms</td>' +
+                '</tr>';
+        }).join('');
+    }
+
+    function latencyCopyText() {
+        if (!reportData) return '';
+        const entries = Array.isArray(reportData.blocking_latencies) ? reportData.blocking_latencies : [];
+        if (entries.length === 0) return '未发现阻断时延 >1ms 的 NPatch 阻断报文。';
+        const lines = ['session_id,flow,stage,trigger_frame,trigger_time,block_frame,block_time,delay_ms,window,ip_id'];
+        entries.forEach(entry => lines.push([
+            entry.session_id, entry.flow_id, entry.stage, entry.trigger_frame_index,
+            entry.trigger_timestamp_text, entry.block_frame_index, entry.block_timestamp_text,
+            (Number(entry.delay_us) / 1000).toFixed(3), entry.block_window,
+            '0x' + Number(entry.block_ip_id).toString(16).toUpperCase().padStart(4, '0')
+        ].join(',')));
+        return lines.join('\n');
+    }
+
     function renderScan(scan) {
         const box = el('scanContent');
         if (!scan) {
@@ -1634,6 +1699,7 @@
         if (!reportData) { alert('请先分析 PCAP'); return; }
         let text = '';
         if (currentTab === 'verify') text = verifyPage ? verifyPage.reportText : '当前未启用阻断验证模式。';
+        else if (currentTab === 'latency') text = latencyCopyText();
         else if (currentTab === 'json') text = sessionJsonText;
         else if (currentTab === 'csv') text = sessionCsvText;
         else if (currentTab === 'scan') text = reportData.scan ? JSON.stringify(reportData.scan, null, 2) : '';

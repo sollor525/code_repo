@@ -71,7 +71,7 @@
   （对齐 Wireshark `tcp.acked_unseen` 的意图）。
 - 双向五元组归并、三次握手 / 四次挥手 / RST 状态机、流统计（原 `StreamManager` 仍保留，
   供旧集成测试与底层复用；新的会话视图在 `session.rs` 中独立实现）。
-- NPatch 方向+阶段阻断验证（12 种组合）、信息泄露检测与未阻断会话导出。
+- NPatch 方向+阶段阻断验证（12 种组合）、信息泄露检测、阻断时延异常（IP-ID+窗口888，>1ms）与未阻断会话导出。
 
 ## 与 Wireshark 的已知边界
 
@@ -97,7 +97,7 @@
 ## 测试
 
 ```bash
-cargo test        # 105 个单元测试 + 26 个移植的端到端集成测试
+cargo test        # 106 个单元测试 + 26 个移植的端到端集成测试
 ```
 
 `tests/handshake_reset.rs` 仍覆盖原 `StreamManager` 的阻断模式、大小端 PCAP 与真实
