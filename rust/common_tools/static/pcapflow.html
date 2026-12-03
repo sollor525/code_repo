@@ -490,7 +490,7 @@
                                     <li><b>镜像不完整</b>：参考 Wireshark，仅当存在序列缺口、ACKed-unseen（ACK 确认了未捕获数据）或 IP 分片缺失时判定；SYN-only（主机不存在）、SYN+RST（端口关闭）、midstream 抓包本身不当作丢包。</li>
                                     <li><b>抓包完整性独立筛选</b>：该页由服务端按 <code>mirror_incomplete=1</code> 单独筛选并独立分页，不会用「当前会话页没有丢包证据」推断整份抓包没有丢包证据。</li>
                                     <li><b>NPatch V1 扫描检测</b>：按 (sip,dip) 固定窗口统计 IPv4 TCP SYN/SYN-ACK，命中 SYN 扫描、重传型扫描或失败连接扫描策略。</li>
-                                    <li><b>阻断时延</b>：识别带 IP-ID（0x6688/0x8866）和窗口 888 特征的 NPatch 阻断报文，列出相对触发报文时延超过 1ms 的会话。对 client 的阻断取客户端 SYN / 握手 ACK / 首个请求为触发；对 server 的阻断取服务器 SYN-ACK / 首个响应为触发；双向阻断按两个方向分别列出。</li>
+                                    <li><b>阻断时延</b>：识别带 IP-ID（0x6688/0x8866）和窗口 888 特征的 NPatch 阻断报文，列出相对触发报文时延超过 1ms 的会话。对 client 的阻断取客户端 SYN / 握手 ACK / 首个请求为触发；对 server 的阻断取服务器 SYN-ACK / 首个响应为触发；双向阻断按两个方向分别列出。每个方向只取第一个阻断包，后续重复 RST 不参与判定；页面帧号与 Wireshark 一致（从 1 开始）。</li>
                                 </ul>
                             </div>
                             <div>
@@ -1517,10 +1517,10 @@
         body.innerHTML = entries.map(entry => {
             const stage = entry.stage === 'syn' ? 'SYN' : (entry.stage === 'ack' ? 'ACK' : 'Hijack/请求');
             const target = entry.block_to_client ? '→客户端' : '→服务器';
-            const trigger = '#' + entry.trigger_frame_index + ' · ' + esc(entry.trigger_timestamp_text) +
+            const trigger = '#' + (Number(entry.trigger_frame_index) + 1) + ' · ' + esc(entry.trigger_timestamp_text) +
                 '<div class="pf-flow-sub">' + esc(entry.trigger_flags_text || '—') +
                 ' · 负载 ' + entry.trigger_payload_len + 'B</div>';
-            const block = '#' + entry.block_frame_index + ' · ' + esc(entry.block_timestamp_text) +
+            const block = '#' + (Number(entry.block_frame_index) + 1) + ' · ' + esc(entry.block_timestamp_text) +
                 '<div class="pf-flow-sub">' + esc(entry.block_flags_text || '—') +
                 ' · 窗口=' + entry.block_window + ' · IP-ID=0x' +
                 Number(entry.block_ip_id).toString(16).toUpperCase().padStart(4, '0') + '</div>';
@@ -1541,8 +1541,8 @@
         if (entries.length === 0) return '未发现阻断时延 >1ms 的 NPatch 阻断报文。';
         const lines = ['session_id,flow,stage,block_direction,trigger_frame,trigger_time,block_frame,block_time,delay_ms,window,ip_id'];
         entries.forEach(entry => lines.push([
-            entry.session_id, entry.flow_id, entry.stage, entry.block_to_client ? 'client' : 'server', entry.trigger_frame_index,
-            entry.trigger_timestamp_text, entry.block_frame_index, entry.block_timestamp_text,
+            entry.session_id, entry.flow_id, entry.stage, entry.block_to_client ? 'client' : 'server', entry.trigger_frame_index + 1,
+            entry.trigger_timestamp_text, entry.block_frame_index + 1, entry.block_timestamp_text,
             (Number(entry.delay_us) / 1000).toFixed(3), entry.block_window,
             '0x' + Number(entry.block_ip_id).toString(16).toUpperCase().padStart(4, '0')
         ].join(',')));

@@ -1496,6 +1496,8 @@ fn detect_npatch_block_latencies(
     let mut first_server_synack: Option<&PacketInfo> = None;
     let mut first_server_packet: Option<&PacketInfo> = None;
     let mut first_server_data: Option<&PacketInfo> = None;
+    let mut evaluated_client_block = false;
+    let mut evaluated_server_block = false;
 
     for &packet in packets {
         let flags = TcpFlags::from_byte(tcp_flags(packet));
@@ -1508,52 +1510,67 @@ fn detect_npatch_block_latencies(
             win888 && is_npatch_hijack_ip_id(packet.ip_id) && (flags.rst || is_hijack);
 
         if npatch_block {
-            let (trigger, stage) = if to_client {
-                if !handshake_complete {
-                    (first_syn, "syn")
-                } else if let Some(data) = first_client_data {
-                    (Some(data), "hijack")
-                } else {
-                    (handshake_ack.or(first_syn), "ack")
-                }
-            } else if let Some(data) = first_server_data {
-                // 对 server 阻断以服务器响应/数据为触发报文。
-                (Some(data), "hijack")
-            } else if !handshake_complete {
-                (first_server_synack.or(first_server_packet), "syn")
+            let already_evaluated = if to_client {
+                evaluated_client_block
             } else {
-                (first_server_packet.or(handshake_ack), "ack")
+                evaluated_server_block
             };
-            if let Some(trigger) = trigger {
-                if packet_order(packet) > packet_order(trigger) {
-                    let delay_us = packet.timestamp.saturating_sub(trigger.timestamp);
-                    if delay_us > 1_000 {
-                        out.push(SessionBlockLatency {
-                            trigger_frame_index: trigger.frame_index,
-                            trigger_timestamp: trigger.timestamp,
-                            trigger_timestamp_text: format_timestamp(Some(trigger.timestamp)),
-                            trigger_flags: trigger.tcp_flags,
-                            trigger_flags_text: trigger
-                                .tcp_flags
-                                .map(crate::types::packet::describe_tcp_flags)
-                                .unwrap_or_default(),
-                            trigger_payload_len: trigger.payload_len as u32,
-                            trigger_to_client: trigger.dst_ip == client_ip
-                                && trigger.dst_port == client_port,
-                            block_to_client: to_client,
-                            block_frame_index: packet.frame_index,
-                            block_timestamp: packet.timestamp,
-                            block_timestamp_text: format_timestamp(Some(packet.timestamp)),
-                            block_flags: packet.tcp_flags,
-                            block_flags_text: packet
-                                .tcp_flags
-                                .map(crate::types::packet::describe_tcp_flags)
-                                .unwrap_or_default(),
-                            block_window: packet.tcp_window.unwrap_or(0),
-                            block_ip_id: packet.ip_id.unwrap_or(0),
-                            delay_us,
-                            stage: stage.to_string(),
-                        });
+            if already_evaluated {
+                // 同一方向只看第一个 NPatch 阻断包；后续重复 RST/重传不能作为
+                // 慢阻断证据。首个阻断包很快时应直接通过。
+            } else {
+                if to_client {
+                    evaluated_client_block = true;
+                } else {
+                    evaluated_server_block = true;
+                }
+                let (trigger, stage) = if to_client {
+                    if !handshake_complete {
+                        (first_syn, "syn")
+                    } else if let Some(data) = first_client_data {
+                        (Some(data), "hijack")
+                    } else {
+                        (handshake_ack.or(first_syn), "ack")
+                    }
+                } else if let Some(data) = first_server_data {
+                    // 对 server 阻断以服务器响应/数据为触发报文。
+                    (Some(data), "hijack")
+                } else if !handshake_complete {
+                    (first_server_synack.or(first_server_packet), "syn")
+                } else {
+                    (first_server_packet.or(handshake_ack), "ack")
+                };
+                if let Some(trigger) = trigger {
+                    if packet_order(packet) > packet_order(trigger) {
+                        let delay_us = packet.timestamp.saturating_sub(trigger.timestamp);
+                        if delay_us > 1_000 {
+                            out.push(SessionBlockLatency {
+                                trigger_frame_index: trigger.frame_index,
+                                trigger_timestamp: trigger.timestamp,
+                                trigger_timestamp_text: format_timestamp(Some(trigger.timestamp)),
+                                trigger_flags: trigger.tcp_flags,
+                                trigger_flags_text: trigger
+                                    .tcp_flags
+                                    .map(crate::types::packet::describe_tcp_flags)
+                                    .unwrap_or_default(),
+                                trigger_payload_len: trigger.payload_len as u32,
+                                trigger_to_client: trigger.dst_ip == client_ip
+                                    && trigger.dst_port == client_port,
+                                block_to_client: to_client,
+                                block_frame_index: packet.frame_index,
+                                block_timestamp: packet.timestamp,
+                                block_timestamp_text: format_timestamp(Some(packet.timestamp)),
+                                block_flags: packet.tcp_flags,
+                                block_flags_text: packet
+                                    .tcp_flags
+                                    .map(crate::types::packet::describe_tcp_flags)
+                                    .unwrap_or_default(),
+                                block_window: packet.tcp_window.unwrap_or(0),
+                                block_ip_id: packet.ip_id.unwrap_or(0),
+                                delay_us,
+                                stage: stage.to_string(),
+                            });
+                        }
                     }
                 }
             }

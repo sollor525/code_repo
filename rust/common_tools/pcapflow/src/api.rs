@@ -1942,6 +1942,28 @@ mod tests {
         let bytes = build_pcap(&fast);
         let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
         assert_eq!(report.blocking_latency_count, 0);
+
+        // 同方向后续重复 RST 即使出现较晚，也不能因为首个阻断包已经很快而误报。
+        let mut duplicate = fast.clone();
+        duplicate.push((
+            1_003_000,
+            build_frame(
+                SERVER,
+                CLIENT,
+                80,
+                CLIENT_PORT,
+                501,
+                101,
+                RST,
+                888,
+                60,
+                0x8866,
+                &[],
+            ),
+        ));
+        let bytes = build_pcap(&duplicate);
+        let report = analyze_bytes(&bytes, &AnalyzeOptions::default()).expect("分析失败");
+        assert_eq!(report.blocking_latency_count, 0);
     }
 
     #[test]
