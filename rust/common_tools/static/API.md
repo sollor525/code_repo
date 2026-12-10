@@ -62,14 +62,15 @@
   "sudo_password": "***",
   "expected_host_key": "SHA256:...",
   "extra_command": "ss -lntp",
-  "extra_command_sudo": true
+  "extra_command_sudo": true,
+  "install_dependencies": true
 }
 ```
 
 - `auth_type` 为 `password` 或 `key`；`key` 时把私钥内容放入 `private_key`。
 - `expected_host_key` 为空时首次连接接受并在响应中返回 `host_key_fingerprint`；后续填入该值可校验指纹，不匹配会拒绝连接。
 - `sudo_password` 仅用于本次请求；磁盘 IO 与 Docker 采集会尝试 `sudo`，失败时在 `warnings` 中说明。
-- `extra_command` 为可选补充排查命令（最多 2000 字符），原始输出写入 `extra_command_output` 和 `ai_report`，不做解析。
+- `extra_command` 为可选补充排查命令（最多 2000 字符），原始输出写入 `extra_command_output` 和 `ai_report`，不做解析。`install_dependencies` 默认 true；缺少 sysstat / iotop 时会尝试通过 apt-get、dnf、yum 或 apk 自动安装，安装结果写入 `dependencies_installed` 和 `dependency_install_output`。
 - 只支持 Linux 远程主机；凭据不写入磁盘。
 
 响应 `data` 包含：
@@ -81,6 +82,7 @@
 | `top_cpu` / `top_cpu_threads` | CPU 占用进程和线程排行（PID/TID、程序、CPU%） |
 | `top_memory` | 内存占用进程排行（RSS/VSZ） |
 | `top_io` | 磁盘 IO 进程排行（读/写 KB/s，通常需要 sudo） |
+| `dependencies_installed` / `dependency_install_output` | 为磁盘 IO 自动安装的软件包及安装输出 |
 | `docker_containers` | 容器 ID、名称、镜像、状态、CPU/内存/网络/块设备 IO |
 | `compromise` | 失陷分析：风险等级、评分、发现线索、网络连接、可疑进程（含 TracerPid / LD_PRELOAD）、持久化项、账号、SUID 文件、隐藏进程、服务版本、登录摘要 |
 | `disks` | 文件系统、挂载点、容量、已用、使用率 |

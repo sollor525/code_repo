@@ -46,6 +46,13 @@ pub struct SshAnalyzeRequest {
     /// 补充命令是否使用 sudo
     #[serde(default)]
     pub extra_command_sudo: bool,
+    /// 缺少 sysstat / iotop 时是否自动安装，默认开启
+    #[serde(default = "default_install_dependencies")]
+    pub install_dependencies: bool,
+}
+
+fn default_install_dependencies() -> bool {
+    true
 }
 
 fn default_port() -> u16 {
@@ -200,6 +207,10 @@ pub struct SshAnalysis {
     pub top_cpu_threads: Vec<ThreadUsage>,
     pub top_memory: Vec<ProcessUsage>,
     pub top_io: Vec<IoUsage>,
+    /// 为采集磁盘 IO 自动安装的软件包
+    pub dependencies_installed: Vec<String>,
+    /// 自动安装依赖的原始输出
+    pub dependency_install_output: Option<String>,
     pub docker_containers: Vec<DockerContainer>,
     pub disks: Vec<DiskUsage>,
     /// 失陷排查结果（仅根据常见痕迹和启发式规则，不替代人工取证）
@@ -321,15 +332,21 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
             .sudo_password
             .clone()
             .or_else(|| request.password.clone()),
+        install_dependencies: request.install_dependencies,
+        dependencies_installed: Vec::new(),
+        dependency_install_output: None,
         warnings: Vec::new(),
     };
     let summary = collector.collect_summary().await;
     let top_cpu = collector.collect_top_cpu().await;
     let top_cpu_threads = collector.collect_top_threads().await;
     let top_memory = collector.collect_top_memory().await;
+    collector.ensure_io_dependencies().await;
     let top_io = collector.collect_top_io().await;
     let docker_containers = collector.collect_docker().await;
     let disks = collector.collect_disks().await;
+    let dependencies_installed = collector.dependencies_installed.clone();
+    let dependency_install_output = collector.dependency_install_output.clone();
     let compromise = collector.collect_compromise().await;
     let extra_command = request
         .extra_command
@@ -371,6 +388,8 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
         top_cpu_threads,
         top_memory,
         top_io,
+        dependencies_installed,
+        dependency_install_output,
         docker_containers,
         disks,
         compromise,
@@ -468,6 +487,9 @@ async fn authenticate(
 struct Collector {
     session: client::Handle<ClientHandler>,
     sudo_password: Option<String>,
+    install_dependencies: bool,
+    dependencies_installed: Vec<String>,
+    dependency_install_output: Option<String>,
     warnings: Vec<String>,
 }
 
@@ -477,13 +499,94 @@ impl Collector {
     }
 
     async fn privileged(&mut self, command: &str) -> Result<CommandOutput, String> {
-        run_command(
+        self.privileged_timeout(command, COMMAND_TIMEOUT).await
+    }
+
+    async fn privileged_timeout(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        run_command_timeout(
             &mut self.session,
             command,
             true,
             self.sudo_password.as_deref(),
+            timeout,
         )
         .await
+    }
+
+    async fn ensure_io_dependencies(&mut self) {
+        if !self.install_dependencies {
+            return;
+        }
+        let pidstat = self
+            .normal("command -v pidstat >/dev/null 2>&1")
+            .await
+            .map(|output| output.ok())
+            .unwrap_or(false);
+        let iotop = self
+            .normal("command -v iotop >/dev/null 2>&1")
+            .await
+            .map(|output| output.ok())
+            .unwrap_or(false);
+        if pidstat && iotop {
+            return;
+        }
+        let manager = self
+            .normal("command -v apt-get >/dev/null 2>&1 && echo apt-get || (command -v dnf >/dev/null 2>&1 && echo dnf || (command -v yum >/dev/null 2>&1 && echo yum || (command -v apk >/dev/null 2>&1 && echo apk || true)))")
+            .await
+            .ok()
+            .map(|output| output.stdout.trim().to_string())
+            .unwrap_or_default();
+        let install_command = match manager.as_str() {
+            "apt-get" => "DEBIAN_FRONTEND=noninteractive apt-get install -y sysstat iotop",
+            "dnf" => "dnf install -y sysstat iotop",
+            "yum" => "yum install -y sysstat iotop",
+            "apk" => "apk add sysstat iotop",
+            _ => {
+                self.warnings.push(
+                    "缺少 sysstat / iotop，但未找到 apt-get、dnf、yum 或 apk，无法自动安装"
+                        .to_string(),
+                );
+                return;
+            }
+        };
+        match self
+            .privileged_timeout(install_command, Duration::from_secs(120))
+            .await
+        {
+            Ok(output) if output.ok() => {
+                self.dependencies_installed = vec!["sysstat".to_string(), "iotop".to_string()];
+                self.dependency_install_output = Some(format!(
+                    "{}{}",
+                    output.stdout,
+                    if output.stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[stderr]\n{}", output.stderr)
+                    }
+                ));
+            }
+            Ok(output) => {
+                self.warnings.push(format!(
+                    "自动安装 sysstat / iotop 失败：{}",
+                    output
+                        .stderr
+                        .lines()
+                        .chain(output.stdout.lines())
+                        .last()
+                        .unwrap_or("未知错误")
+                ));
+                self.dependency_install_output =
+                    Some(format!("{}{}", output.stdout, output.stderr));
+            }
+            Err(error) => {
+                self.warnings
+                    .push(format!("自动安装 sysstat / iotop 失败：{}", error));
+            }
+        }
     }
 
     async fn collect_summary(&mut self) -> SystemSummary {
@@ -605,6 +708,8 @@ impl Collector {
     }
 
     async fn collect_top_io(&mut self) -> Vec<IoUsage> {
+        let pidstat_available = self.has_command("pidstat").await;
+        let iotop_available = self.has_command("iotop").await;
         if let Some(stdout) = self.collect_with_optional_sudo("pidstat -d 1 1").await {
             let rows = parse_pidstat_io(&stdout);
             if !rows.is_empty() {
@@ -617,11 +722,24 @@ impl Collector {
                 return rows;
             }
         }
-        self.warnings.push(
-            "无法采集磁盘 IO 进程排行：需要 sudo 权限，且服务器需安装 pidstat（sysstat）或 iotop"
-                .to_string(),
-        );
+        if pidstat_available || iotop_available {
+            self.warnings.push(
+                "未采集到磁盘 IO 进程排行：采样窗口内没有明显的磁盘 IO 活动，或工具没有输出"
+                    .to_string(),
+            );
+        } else {
+            self.warnings.push(
+                "无法采集磁盘 IO 进程排行：服务器未安装 pidstat（sysstat）或 iotop".to_string(),
+            );
+        }
         Vec::new()
+    }
+
+    async fn has_command(&mut self, command: &str) -> bool {
+        self.normal(&format!("command -v {} >/dev/null 2>&1", command))
+            .await
+            .map(|output| output.ok())
+            .unwrap_or(false)
     }
 
     async fn collect_with_optional_sudo(&mut self, command: &str) -> Option<String> {
@@ -1039,6 +1157,16 @@ async fn run_command(
     sudo: bool,
     sudo_password: Option<&str>,
 ) -> Result<CommandOutput, String> {
+    run_command_timeout(session, command, sudo, sudo_password, COMMAND_TIMEOUT).await
+}
+
+async fn run_command_timeout(
+    session: &mut client::Handle<ClientHandler>,
+    command: &str,
+    sudo: bool,
+    sudo_password: Option<&str>,
+    timeout: Duration,
+) -> Result<CommandOutput, String> {
     let quoted = shell_quote(command);
     let full = if sudo {
         if sudo_password.is_some() {
@@ -1102,7 +1230,7 @@ async fn run_command(
         output
     };
 
-    tokio::time::timeout(COMMAND_TIMEOUT, collect)
+    tokio::time::timeout(timeout, collect)
         .await
         .map_err(|_| "远程命令执行超时".to_string())
 }
@@ -1296,16 +1424,35 @@ fn parse_pidstat_io(text: &str) -> Vec<IoUsage> {
     let mut rows = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 || !parts[0].chars().all(|c| c.is_ascii_digit()) {
+        // 带时间列的输出：HH:MM:SS UID PID kB_rd/s kB_wr/s kB_ccwr/s iodelay Command
+        // 不带时间列时从 UID 开始。
+        let offset = if parts
+            .first()
+            .map(|value| is_clock_time(value))
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
+        if parts.len() < 7 + offset || !parts[offset].chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        // 列：UID PID kB_rd/s kB_wr/s kB_ccwr/s iodelay Command
-        let read = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        let write = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let read = parts
+            .get(2 + offset)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let write = parts
+            .get(3 + offset)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
         rows.push(IoUsage {
-            pid: parts[1].parse().unwrap_or(0),
+            pid: parts
+                .get(1 + offset)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             command: parts
-                .get(6..)
+                .get(6 + offset..)
                 .map(|rest| rest.join(" "))
                 .unwrap_or_default(),
             read_kb_s: read,
@@ -1316,6 +1463,18 @@ fn parse_pidstat_io(text: &str) -> Vec<IoUsage> {
         }
     }
     rows
+}
+
+fn is_clock_time(value: &str) -> bool {
+    let mut parts = value.split(':');
+    let (Some(hour), Some(minute), Some(second), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [hour, minute, second]
+        .iter()
+        .all(|part| part.len() <= 2 && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn parse_iotop(text: &str) -> Vec<IoUsage> {
@@ -1932,6 +2091,18 @@ fn build_ai_report(analysis: &SshAnalysis) -> String {
     ));
     report.push_str("## 结论\n\n");
     report.push_str(&analysis.conclusion);
+    if !analysis.dependencies_installed.is_empty() {
+        report.push_str("\n\n## 依赖安装\n\n");
+        report.push_str(&format!(
+            "为采集磁盘 IO 自动安装了：{}\n",
+            analysis.dependencies_installed.join("、")
+        ));
+        if let Some(output) = &analysis.dependency_install_output {
+            report.push_str("\n```text\n");
+            report.push_str(&output.chars().take(4000).collect::<String>());
+            report.push_str("\n```\n");
+        }
+    }
     if let Some(command) = &analysis.extra_command {
         report.push_str("\n\n## 补充命令\n\n");
         report.push_str(&format!(
@@ -2040,6 +2211,16 @@ mod tests {
         assert_eq!(rows[0].pid, 1234);
         assert_eq!(rows[0].read_kb_s, 1.5);
         assert_eq!(rows[0].command, "nginx");
+
+        let pidstat_with_time = "01:45:44 0 1227200 0.00 3.92 0.00 0 titanagent\n";
+        let rows = parse_pidstat_io(pidstat_with_time);
+        assert_eq!(rows[0].pid, 1227200);
+        assert_eq!(rows[0].write_kb_s, 3.92);
+        assert_eq!(rows[0].command, "titanagent");
+        let real = "Linux 5.4.0-216-generic (npatch) \t12/11/26 \t_x86_64_\t(8 CPU)\n\n01:45:43      UID       PID   kB_rd/s   kB_wr/s kB_ccwr/s iodelay  Command\n01:45:44        0   1227200      0.00      3.92      0.00       0  titanagent\n\nAverage:      UID       PID   kB_rd/s   kB_wr/s kB_ccwr/s iodelay  Command\nAverage:        0   1227200      0.00      3.92      0.00       0  titanagent\n";
+        let rows = parse_pidstat_io(real);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 1227200);
     }
 
     #[test]
@@ -2056,6 +2237,7 @@ mod tests {
             expected_host_key: None,
             extra_command: None,
             extra_command_sudo: false,
+            install_dependencies: true,
         };
         assert!(validate_request(&request).is_err());
         request.password = Some("secret".to_string());

@@ -145,6 +145,7 @@
                             </div>
 
                             <div class="form-group" style="margin:0;"><label class="form-label" for="sudoPassword">sudo 密码（可选，用于磁盘 IO / Docker）</label><input class="form-input" id="sudoPassword" type="password" autocomplete="off"></div>
+                            <label class="pf-check" style="display:flex;align-items:center;gap:6px;font-size:0.74rem;color:var(--ink-dim);"><input type="checkbox" id="installDependencies" checked> 缺少 sysstat / iotop 时自动安装（默认开启）</label>
 
                             <details class="ssh-advanced">
                                 <summary>高级选项：主机指纹 / 补充命令</summary>
@@ -357,7 +358,10 @@
             el('warnings').classList.add('ssh-hidden');
         }
         el('fingerprintLine').innerHTML = '主机指纹：<span class="ssh-fingerprint">' + esc(data.host_key_fingerprint || '未知') +
-            '</span> · ' + (data.host_key_verified ? '已验证' : '首次连接，未验证');
+            '</span> · ' + (data.host_key_verified ? '已验证' : '首次连接，未验证') +
+            ((data.dependencies_installed && data.dependencies_installed.length)
+                ? ' · 已安装依赖：' + esc(data.dependencies_installed.join('、'))
+                : '');
 
         renderCompromise(data.compromise || {});
 
@@ -411,7 +415,8 @@
             sudo_password: el('sudoPassword').value || null,
             expected_host_key: el('expectedFingerprint').value.trim() || null,
             extra_command: el('extraCommand').value.trim() || null,
-            extra_command_sudo: el('extraSudo').checked
+            extra_command_sudo: el('extraSudo').checked,
+            install_dependencies: el('installDependencies').checked
         };
         try {
             const response = await fetch('/api/ssh/analyze', {
