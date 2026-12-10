@@ -9,10 +9,28 @@
     <style>
         .ssh-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px; }
         .ssh-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
-        .ssh-grid2 .form-group { margin-bottom: 0; }
+        .ssh-host-grid { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 8px 10px; align-items: end; }
+        .ssh-grid2 .form-group, .ssh-host-grid .form-group { margin-bottom: 0; }
         .ssh-body .form-input, .ssh-body .form-select, .ssh-body .form-textarea { padding: 8px 10px; font-size: 0.8rem; }
-        .ssh-body .form-textarea { min-height: 82px; }
+        .ssh-body .form-textarea { min-height: 76px; }
+        .ssh-body .form-label { margin-bottom: 5px; }
         .ssh-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .ssh-actions .btn-primary { min-width: 132px; }
+        .ssh-advanced { border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--inset); }
+        .ssh-advanced > summary { padding: 8px 10px; cursor: pointer; font-family: var(--font-display); font-size: 0.75rem; font-weight: 600; color: var(--ink-dim); }
+        .ssh-advanced[open] > summary { border-bottom: 1px solid var(--line); }
+        .ssh-advanced-body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+        .workspace.ssh-workspace { grid-template-columns: minmax(330px, 0.86fr) minmax(0, 1.14fr); }
+        .ssh-empty { display: flex; flex-direction: column; gap: 7px; padding: 8px 2px; }
+        .ssh-empty b { color: var(--ink-dim); font-size: 0.8rem; }
+        .ssh-empty span { font-size: 0.74rem; color: var(--ink-faint); line-height: 1.6; }
+        @media (max-width: 980px) {
+            .workspace.ssh-workspace { grid-template-columns: 1fr; overflow-y: auto; align-content: start; }
+            .workspace.ssh-workspace .card { min-height: auto; }
+            .ssh-body { overflow: visible; }
+            .ssh-result-body { min-height: 420px; }
+            .ssh-host-grid { grid-template-columns: minmax(0, 1fr) 92px; }
+        }
         .ssh-status { font-size: 0.74rem; color: var(--ink-faint); line-height: 1.5; }
         .ssh-status.error { color: var(--err); }
         .ssh-status.ok { color: var(--ok); }
@@ -107,13 +125,15 @@
                     <p>通过 SSH 连接 Linux 主机，汇总 CPU、内存、线程、磁盘 IO、Docker 占用，并做失陷排查；先给出最终结论，同时生成可粘贴给 AI 分析的详细报告。</p>
                 </header>
 
-                <div class="workspace io">
+                <div class="workspace io ssh-workspace">
                     <div class="card">
                         <div class="card-header"><h2 class="card-title">连接与采集</h2></div>
                         <div class="ssh-body">
-                            <div class="ssh-grid2">
+                            <div class="ssh-host-grid">
                                 <div class="form-group"><label class="form-label" for="host">主机 / IP</label><input class="form-input" id="host" placeholder="10.0.0.10 或 host.example.com" autocomplete="off"></div>
                                 <div class="form-group"><label class="form-label" for="port">SSH 端口</label><input class="form-input" id="port" type="number" value="22" min="1" max="65535"></div>
+                            </div>
+                            <div class="ssh-grid2">
                                 <div class="form-group"><label class="form-label" for="username">用户名</label><input class="form-input" id="username" placeholder="root / ops" autocomplete="off"></div>
                                 <div class="form-group"><label class="form-label" for="authType">认证方式</label><select class="form-select" id="authType" onchange="toggleAuth()"><option value="password">密码</option><option value="key">私钥</option></select></div>
                             </div>
@@ -124,19 +144,23 @@
                                 <div class="form-group" style="margin:0;"><label class="form-label" for="passphrase">私钥口令（可选）</label><input class="form-input" id="passphrase" type="password" autocomplete="off"></div>
                             </div>
 
-                            <div class="ssh-grid2">
-                                <div class="form-group" style="margin:0;"><label class="form-label" for="sudoPassword">sudo 密码（可选）</label><input class="form-input" id="sudoPassword" type="password" autocomplete="off"></div>
-                                <div class="form-group" style="margin:0;"><label class="form-label" for="expectedFingerprint">已确认主机指纹（可选）</label><input class="form-input" id="expectedFingerprint" placeholder="SHA256:..."></div>
-                            </div>
+                            <div class="form-group" style="margin:0;"><label class="form-label" for="sudoPassword">sudo 密码（可选，用于磁盘 IO / Docker）</label><input class="form-input" id="sudoPassword" type="password" autocomplete="off"></div>
 
-                            <div class="form-group" style="margin:0;"><label class="form-label" for="extraCommand">补充排查命令（可选）</label><textarea class="form-textarea" id="extraCommand" spellcheck="false" placeholder="例如：ss -lntp、journalctl -u nginx --no-pager -n 200"></textarea></div>
-                            <label class="pf-check" style="display:flex;align-items:center;gap:6px;font-size:0.74rem;color:var(--ink-dim);"><input type="checkbox" id="extraSudo"> 补充命令使用 sudo 执行</label>
+                            <details class="ssh-advanced">
+                                <summary>高级选项：主机指纹 / 补充命令</summary>
+                                <div class="ssh-advanced-body">
+                                    <div class="form-group" style="margin:0;"><label class="form-label" for="expectedFingerprint">已确认主机指纹（可选）</label><input class="form-input" id="expectedFingerprint" placeholder="SHA256:..."></div>
+                                    <div class="form-group" style="margin:0;"><label class="form-label" for="extraCommand">补充排查命令（可选）</label><textarea class="form-textarea" id="extraCommand" spellcheck="false" placeholder="例如：ss -lntp、journalctl -u nginx --no-pager -n 200"></textarea></div>
+                                    <label class="pf-check" style="display:flex;align-items:center;gap:6px;font-size:0.74rem;color:var(--ink-dim);"><input type="checkbox" id="extraSudo"> 补充命令使用 sudo 执行</label>
+                                    <p class="ssh-note" style="margin:0;">补充命令会按输入内容在远程执行，请自行确认影响。</p>
+                                </div>
+                            </details>
 
                             <div class="ssh-actions">
                                 <button class="btn btn-primary" id="analyzeBtn" onclick="analyze()">开始分析</button>
                                 <span class="ssh-status" id="status"></span>
                             </div>
-                            <p class="ssh-note" style="margin:0;">默认只执行固定的只读采集项；补充命令会按输入内容在远程执行，请自行确认影响。sudo 密码和连接凭据仅在本次请求内存中使用。</p>
+                            <p class="ssh-note" style="margin:0;">默认只执行固定的只读采集项。sudo 密码和连接凭据仅在本次请求内存中使用，不写入磁盘。</p>
                         </div>
                     </div>
 
@@ -150,7 +174,7 @@
                                 <button class="ssh-tab" id="tabReport" onclick="switchSshTab('report')">AI 报告</button>
                             </div>
                             <div class="ssh-pane active" id="sshPaneConclusion">
-                                <p class="ssh-note" id="conclusionHint">连接成功后在此显示最终结论。</p>
+                                <div class="ssh-empty" id="conclusionHint"><b>连接成功后开始分析</b><span>左侧填写 SSH 连接信息，点击「开始分析」。结果会先给出最终结论，再提供失陷分析、资源明细和可粘贴给 AI 的报告。</span></div>
                                 <div class="ssh-hidden" id="resultCard">
                                     <p class="ssh-note" id="meta" style="margin:0 0 8px;"></p>
                                     <div class="ssh-conclusion" id="conclusion"></div>
@@ -160,7 +184,7 @@
                                 </div>
                             </div>
                             <div class="ssh-pane" id="sshPaneCompromise">
-                                <p class="ssh-note" id="compromiseHint">失陷分析仅在分析完成后显示。</p>
+                                <div class="ssh-empty" id="compromiseHint"><b>失陷分析</b><span>检查可疑网络连接、临时目录进程、隐藏进程、账号、持久化、SUID 和容器逃逸线索。分析完成后在此显示。</span></div>
                                 <div class="ssh-hidden" id="compromiseCard">
                                     <div class="ssh-section-title" style="display:flex;justify-content:space-between;gap:10px;align-items:center;"><span class="ssh-note" id="compromiseRisk"></span></div>
                                     <div id="compromiseFindings"></div>
@@ -172,7 +196,7 @@
                                 </div>
                             </div>
                             <div class="ssh-pane" id="sshPaneResources">
-                                <p class="ssh-note" id="resourcesHint">资源明细仅在分析完成后显示。</p>
+                                <div class="ssh-empty" id="resourcesHint"><b>资源明细</b><span>按 CPU、内存、线程、磁盘 IO 和 Docker 展示占用最高的进程与容器。分析完成后在此显示。</span></div>
                                 <div class="ssh-hidden" id="detailsCard">
                                     <details class="ssh-details" open><summary>CPU 占用进程</summary><div id="cpuTable"></div></details>
                                     <details class="ssh-details"><summary>CPU 占用线程</summary><div id="threadTable"></div></details>
