@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 use russh::client;
 use russh::{ChannelMsg, Disconnect};
@@ -255,6 +256,8 @@ impl CommandOutput {
 pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> {
     validate_request(&request)?;
     let port = if request.port == 0 { 22 } else { request.port };
+    // 先做 TCP 端口探测，区分“网络/防火墙不通”和“SSH 握手超时”。
+    preflight_tcp(&request.host, port).await?;
     let fingerprint_slot = Arc::new(Mutex::new(None::<String>));
     let handler = ClientHandler {
         expected: request.expected_host_key.clone(),
@@ -269,7 +272,10 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
         client::connect(config, (request.host.as_str(), port), handler),
     )
     .await
-    .map_err(|_| format!("连接 {}:{} 超时", request.host, port))?
+    .map_err(|_| format!(
+        "TCP {}:{} 已连通，但 SSH 握手超时：请检查远程 sshd 是否正常运行、是否限制来源 IP，以及网络中间设备是否重置了 SSH 连接",
+        request.host, port
+    ))?
     .map_err(|error| {
         let actual = fingerprint_slot
             .lock()
@@ -309,7 +315,12 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
 
     let mut collector = Collector {
         session,
-        sudo_password: request.sudo_password.clone(),
+        // 密码认证时若没有单独填写 sudo 密码，默认尝试同一个密码；
+        // 私钥认证没有可复用的密码，必须单独填写。
+        sudo_password: request
+            .sudo_password
+            .clone()
+            .or_else(|| request.password.clone()),
         warnings: Vec::new(),
     };
     let summary = collector.collect_summary().await;
@@ -372,6 +383,23 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
     };
     analysis.ai_report = build_ai_report(&analysis);
     Ok(analysis)
+}
+
+async fn preflight_tcp(host: &str, port: u16) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host, port))).await {
+        Err(_) => Err(format!(
+            "TCP {}:{} 连接超时：主机可能不可达、端口被防火墙/安全组拦截，或 SSH 未监听该端口",
+            host, port
+        )),
+        Ok(Err(error)) => Err(format!(
+            "TCP {}:{} 连接失败：{}。请检查主机地址、端口、防火墙或安全组",
+            host, port, error
+        )),
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Ok(())
+        }
+    }
 }
 
 fn validate_request(request: &SshAnalyzeRequest) -> Result<(), String> {
@@ -946,12 +974,17 @@ impl Collector {
     }
 
     async fn collect_service_versions(&mut self, analysis: &mut CompromiseAnalysis) {
-        let command = "for c in 'sshd -V' 'nginx -v' 'httpd -v' 'redis-server --version' 'mysqld --version' 'php -v' 'java -version' 'docker --version'; do out=$(sh -c \"$c\" 2>&1 | head -1); [ -n \"$out\" ] && echo \"$out\"; done";
+        let command = "for c in 'ssh -V' 'nginx -v' 'httpd -v' 'redis-server --version' 'mysqld --version' 'php -v' 'java -version' 'docker --version'; do out=$(sh -c \"$c\" 2>&1 | head -1); [ -n \"$out\" ] && echo \"$out\"; done";
         if let Some(stdout) = self.collect_with_optional_sudo(command).await {
             analysis.service_versions = stdout
                 .lines()
                 .map(str::trim)
-                .filter(|line| !line.is_empty())
+                .filter(|line| {
+                    !line.is_empty()
+                        && !line.contains("not found")
+                        && !line.contains("unknown option")
+                        && !line.starts_with("sh:")
+                })
                 .take(20)
                 .map(str::to_string)
                 .collect();
@@ -1499,11 +1532,22 @@ fn parse_suspicious_processes(text: &str) -> Vec<SuspiciousProcess> {
         if pid == 0 {
             continue;
         }
+        let ppid = fields[1].trim().parse::<u32>().unwrap_or(0);
+        // 内核线程的父进程是 kthreadd（PID 2），没有用户态可执行文件和 cmdline，
+        // 不能因为 readlink /proc/<pid>/exe 失败就当作异常进程。
+        if pid == 2 || ppid == 2 {
+            continue;
+        }
         let exe = fields[3].trim().to_string();
         let cwd = fields[4].trim().to_string();
         let command = fields[5].trim().to_string();
         let tracer_pid = fields[6].trim().parse::<u32>().unwrap_or(0);
-        let ld_preload = fields[7].trim().to_string();
+        let raw_preload = fields[7].trim();
+        let ld_preload = raw_preload
+            .strip_prefix("LD_PRELOAD=")
+            .unwrap_or(raw_preload)
+            .trim()
+            .to_string();
         let lower = format!("{} {} {}", exe, cwd, command).to_ascii_lowercase();
         let mut reasons = Vec::new();
         if exe.starts_with("/tmp/")
@@ -1536,21 +1580,18 @@ fn parse_suspicious_processes(text: &str) -> Vec<SuspiciousProcess> {
         if let Some(pattern) = patterns.iter().find(|pattern| lower.contains(**pattern)) {
             reasons.push(format!("命令行包含可疑特征：{}", pattern));
         }
-        if exe.is_empty() || exe == "-" {
-            reasons.push("无法读取可执行文件路径".to_string());
-        }
         if tracer_pid > 0 {
             reasons.push(format!("进程正被 PID {} 跟踪（TracerPid）", tracer_pid));
         }
         if !ld_preload.is_empty() {
-            reasons.push("进程环境变量包含 LD_PRELOAD".to_string());
+            reasons.push(format!("进程设置了非空的 LD_PRELOAD={}", ld_preload));
         }
         if reasons.is_empty() {
             continue;
         }
         rows.push(SuspiciousProcess {
             pid,
-            ppid: fields[1].trim().parse().unwrap_or(0),
+            ppid,
             user: fields[2].trim().to_string(),
             exe,
             cwd,
@@ -1720,11 +1761,19 @@ fn finalize_compromise(mut analysis: CompromiseAnalysis) -> CompromiseAnalysis {
             _ => 3,
         };
     }
-    analysis.risk_level = if analysis.score >= 60 {
+    let has_high = analysis
+        .findings
+        .iter()
+        .any(|finding| finding.severity == "high");
+    let has_medium = analysis
+        .findings
+        .iter()
+        .any(|finding| finding.severity == "medium");
+    analysis.risk_level = if has_high {
         "高".to_string()
-    } else if analysis.score >= 20 {
+    } else if has_medium {
         "中".to_string()
-    } else if analysis.score > 0 {
+    } else if !analysis.findings.is_empty() {
         "低".to_string()
     } else {
         "未发现明显异常".to_string()
@@ -1781,7 +1830,11 @@ fn build_conclusion(
             process.command, process.pid, process.cpu_percent
         ));
     }
-    if let Some(thread) = top_threads.first() {
+    if let Some(thread) = top_threads.iter().max_by(|a, b| {
+        a.cpu_percent
+            .partial_cmp(&b.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
         lines.push(format!(
             "CPU 占用最高的线程：{}（进程 {}，线程 {}，{:.1}%）。",
             thread.command, thread.pid, thread.tid, thread.cpu_percent
@@ -1801,14 +1854,13 @@ fn build_conclusion(
             io.command, io.pid, io.read_kb_s, io.write_kb_s
         ));
     }
-    if let Some(disk) = disks.iter().max_by(|a, b| {
-        a.use_percent
-            .partial_cmp(&b.use_percent)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }) {
+    if let Some(disk) = disks.iter().max_by_key(|disk| disk.used_kb) {
         lines.push(format!(
-            "磁盘占用最高：{} 挂载在 {}，已用 {:.1}%。",
-            disk.filesystem, disk.mount, disk.use_percent
+            "磁盘使用量最大：{} 挂载在 {}，已用 {:.1} GB（{:.1}%）。",
+            disk.filesystem,
+            disk.mount,
+            disk.used_kb as f64 / 1024.0 / 1024.0,
+            disk.use_percent
         ));
     }
     if !docker.is_empty() {
@@ -2034,7 +2086,7 @@ mod tests {
             ..Default::default()
         };
         analysis = finalize_compromise(analysis);
-        assert_eq!(analysis.risk_level, "中");
+        assert_eq!(analysis.risk_level, "高");
     }
 
     #[test]
@@ -2046,10 +2098,18 @@ mod tests {
         let row = "123\u{1f}1\u{1f}root\u{1f}/tmp/x\u{1f}/\u{1f}sh -c x\u{1f}456\u{1f}LD_PRELOAD=/tmp/x.so\n";
         let rows = parse_suspicious_processes(row);
         assert_eq!(rows[0].tracer_pid, 456);
+        assert_eq!(rows[0].ld_preload, "/tmp/x.so");
         assert!(rows[0]
             .reasons
             .iter()
             .any(|reason| reason.contains("临时目录")));
+        // 内核线程不应进入可疑进程列表。
+        let kernel = "10\u{1f}2\u{1f}root\u{1f}-\u{1f}/\u{1f}\u{1f}0\u{1f}\n";
+        assert!(parse_suspicious_processes(kernel).is_empty());
+        // 空 LD_PRELOAD= 不能算作注入。
+        let empty_preload =
+            "20\u{1f}1\u{1f}root\u{1f}/usr/bin/agent\u{1f}/\u{1f}agent\u{1f}0\u{1f}LD_PRELOAD=\n";
+        assert!(parse_suspicious_processes(empty_preload).is_empty());
     }
 
     #[test]
