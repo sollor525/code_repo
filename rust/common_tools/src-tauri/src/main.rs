@@ -17,6 +17,7 @@ mod pcap_flow;
 mod pcap_generator;
 mod regex_matcher;
 mod server;
+mod ssh_analysis;
 mod string_converter;
 mod web_api;
 

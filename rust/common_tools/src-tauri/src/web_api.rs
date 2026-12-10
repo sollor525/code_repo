@@ -15,6 +15,7 @@ use crate::pcap_editor::{self, EditReport, EditRequest};
 use crate::pcap_flow::{self, PcapFlowQuery};
 use crate::pcap_generator::{generate_pcap, save_pcap, PcapGenParams};
 use crate::regex_matcher::RegexMatcher;
+use crate::ssh_analysis::{self, SshAnalysis, SshAnalyzeRequest};
 use crate::string_converter::{
     process_string_conversion, StringConvertRequest, StringConvertResponse,
 };
@@ -291,6 +292,20 @@ pub fn create_doc_routes() -> Router {
         "/convert",
         post(doc_convert).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
     )
+}
+
+pub fn create_ssh_routes() -> Router {
+    Router::new().route(
+        "/analyze",
+        post(ssh_analyze).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+    )
+}
+
+async fn ssh_analyze(Json(request): Json<SshAnalyzeRequest>) -> Json<ApiResponse<SshAnalysis>> {
+    match ssh_analysis::analyze(request).await {
+        Ok(data) => Json(ApiResponse::success(data)),
+        Err(error) => Json(ApiResponse::error(error)),
+    }
 }
 
 pub fn create_pcapflow_routes() -> Router {

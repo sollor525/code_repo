@@ -44,6 +44,48 @@
 | POST | `/api/json/format` | JSON：`{input, pretty, sort_keys?, use_tabs?, escape_unicode?}` |
 | POST | `/api/json/search` | JSON：`{input, mode, query, limit?}` |
 | POST | `/api/doc/convert` | JSON：`{content, input_format: auto|markdown|html}`，≤8 MB |
+| POST | `/api/ssh/analyze` | JSON：`{host, port?, username, auth_type: password|key, password?, private_key?, private_key_passphrase?, sudo_password?, expected_host_key?}`；返回结构化资源数据、中文结论与 `ai_report` |
+
+## 远程主机分析
+
+`POST /api/ssh/analyze` 请求体为 JSON：
+
+```json
+{
+  "host": "10.0.0.10",
+  "port": 22,
+  "username": "root",
+  "auth_type": "password",
+  "password": "***",
+  "private_key": null,
+  "private_key_passphrase": null,
+  "sudo_password": "***",
+  "expected_host_key": "SHA256:...",
+  "extra_command": "ss -lntp",
+  "extra_command_sudo": true
+}
+```
+
+- `auth_type` 为 `password` 或 `key`；`key` 时把私钥内容放入 `private_key`。
+- `expected_host_key` 为空时首次连接接受并在响应中返回 `host_key_fingerprint`；后续填入该值可校验指纹，不匹配会拒绝连接。
+- `sudo_password` 仅用于本次请求；磁盘 IO 与 Docker 采集会尝试 `sudo`，失败时在 `warnings` 中说明。
+- `extra_command` 为可选补充排查命令（最多 2000 字符），原始输出写入 `extra_command_output` 和 `ai_report`，不做解析。
+- 只支持 Linux 远程主机；凭据不写入磁盘。
+
+响应 `data` 包含：
+
+| 字段 | 说明 |
+|---|---|
+| `host_key_fingerprint` / `host_key_verified` | 服务器主机指纹及其是否已按请求值校验 |
+| `summary` | 主机名、系统、内核、运行时间、CPU 核数/负载/使用率、内存/交换区、进程数 |
+| `top_cpu` / `top_cpu_threads` | CPU 占用进程和线程排行（PID/TID、程序、CPU%） |
+| `top_memory` | 内存占用进程排行（RSS/VSZ） |
+| `top_io` | 磁盘 IO 进程排行（读/写 KB/s，通常需要 sudo） |
+| `docker_containers` | 容器 ID、名称、镜像、状态、CPU/内存/网络/块设备 IO |
+| `disks` | 文件系统、挂载点、容量、已用、使用率 |
+| `conclusion` | 中文最终结论 |
+| `ai_report` | 可粘贴给 AI 分析的 Markdown 详细报告（含结论、JSON 数据和补充命令输出） |
+| `warnings` | 权限不足、工具缺失、命令失败等采集提示 |
 
 ## PCAP 流分析查询参数
 

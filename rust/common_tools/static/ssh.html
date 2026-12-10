@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>远程主机分析 · 开发辅助工具</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        .ssh-layout { max-width: 1240px; margin: 0 auto; display: grid; gap: 1rem; }
+        .ssh-card { background: var(--surface, #fff); border: 1px solid var(--border, #dde3ea); border-radius: 10px; padding: 1rem 1.1rem; }
+        .ssh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .8rem; }
+        .ssh-field { display: flex; flex-direction: column; gap: .3rem; }
+        .ssh-field label { font-size: .8rem; color: var(--text-secondary, #5d6b7a); }
+        .ssh-field input, .ssh-field select, .ssh-field textarea {
+            border: 1px solid var(--border, #cfd8e3); border-radius: 7px; padding: .55rem .6rem;
+            font: inherit; background: #fff; color: inherit;
+        }
+        .ssh-field textarea { min-height: 120px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .78rem; }
+        .ssh-actions { display: flex; align-items: center; gap: .8rem; margin-top: .9rem; flex-wrap: wrap; }
+        .ssh-status { font-size: .85rem; color: var(--text-secondary, #5d6b7a); }
+        .ssh-status.error { color: #b42318; }
+        .ssh-status.ok { color: #067647; }
+        .ssh-conclusion { white-space: pre-wrap; line-height: 1.75; font-size: .95rem; }
+        .ssh-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .8rem; }
+        .ssh-metric { border: 1px solid var(--border, #dde3ea); border-radius: 9px; padding: .7rem .8rem; }
+        .ssh-metric b { display: block; font-size: 1.15rem; margin-top: .2rem; }
+        .ssh-metric span { font-size: .78rem; color: var(--text-secondary, #5d6b7a); }
+        .ssh-table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+        .ssh-table th, .ssh-table td { text-align: left; padding: .4rem .45rem; border-bottom: 1px solid var(--border, #eef1f5); vertical-align: top; }
+        .ssh-table th { color: var(--text-secondary, #5d6b7a); font-weight: 600; }
+        .ssh-pre { white-space: pre-wrap; word-break: break-word; background: #f7f9fc; border: 1px solid var(--border, #dde3ea); border-radius: 8px; padding: .8rem; max-height: 520px; overflow: auto; font-size: .78rem; line-height: 1.55; }
+        .ssh-warn { background: #fff8e6; border: 1px solid #f0d48a; border-radius: 8px; padding: .65rem .8rem; font-size: .84rem; line-height: 1.6; }
+        .ssh-warn ul { margin: .2rem 0 0 1.1rem; padding: 0; }
+        .ssh-note { font-size: .8rem; color: var(--text-secondary, #5d6b7a); line-height: 1.6; }
+        .ssh-hidden { display: none !important; }
+        .ssh-fingerprint { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .76rem; word-break: break-all; }
+        .ssh-copy { float: right; }
+        .ssh-section-title { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin-bottom: .55rem; }
+        .ssh-section-title h2 { font-size: 1rem; margin: 0; }
+        details.ssh-details { margin-top: .6rem; }
+        details.ssh-details > summary { cursor: pointer; font-size: .85rem; color: var(--text-secondary, #5d6b7a); }
+    </style>
+</head>
+<body>
+<div class="app">
+    <aside class="sidebar">
+        <a class="brand" href="/">
+            <span class="brand-mark" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 17 17" fill="none">
+                    <polyline points="1,11 4,11 5.5,5 7.5,12 9,8 11,8" stroke="#F0B23E" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+                    <polyline points="6,15 10,15 11.5,15 13,15 16,15" stroke="#4FD0E0" stroke-width="1.4" stroke-linecap="round" opacity="0.85"/>
+                </svg>
+            </span>
+            <span>开发辅助工具</span>
+        </a>
+        <nav class="side-nav">
+            <a href="/" class="side-link"><span>首页</span></a>
+            <a href="/ssh.html" class="side-link active"><span>远程主机分析</span></a>
+        </nav>
+        <div class="side-foot"><span class="link-led"><span class="dot"></span>SSH</span></div>
+    </aside>
+
+    <main class="content">
+        <div class="ssh-layout">
+            <header class="content-head">
+                <span class="eyebrow">Remote Linux diagnosis</span>
+                <h1 class="content-title">远程主机系统分析</h1>
+                <p class="content-sub">通过 SSH 连接 Linux 主机，采集 CPU、内存、线程、磁盘 IO、Docker 等资源占用，输出最终结论和可粘贴给 AI 的详细报告。</p>
+            </header>
+
+            <section class="ssh-card">
+                <div class="ssh-section-title"><h2>连接参数</h2><span class="ssh-note">凭据只用于本次请求，不写入磁盘</span></div>
+                <div class="ssh-grid">
+                    <div class="ssh-field"><label for="host">主机 / IP</label><input id="host" placeholder="10.0.0.10 或 host.example.com" autocomplete="off"></div>
+                    <div class="ssh-field"><label for="port">SSH 端口</label><input id="port" type="number" value="22" min="1" max="65535"></div>
+                    <div class="ssh-field"><label for="username">用户名</label><input id="username" placeholder="root / ops" autocomplete="off"></div>
+                    <div class="ssh-field"><label for="authType">认证方式</label>
+                        <select id="authType" onchange="toggleAuth()">
+                            <option value="password">密码</option>
+                            <option value="key">私钥</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="passwordBox" class="ssh-grid" style="margin-top:.8rem;">
+                    <div class="ssh-field"><label for="password">SSH 密码</label><input id="password" type="password" autocomplete="current-password"></div>
+                </div>
+                <div id="keyBox" class="ssh-grid ssh-hidden" style="margin-top:.8rem;">
+                    <div class="ssh-field" style="grid-column: 1 / -1;"><label for="privateKey">私钥内容（OpenSSH / PEM）</label><textarea id="privateKey" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></div>
+                    <div class="ssh-field"><label for="passphrase">私钥口令（可选）</label><input id="passphrase" type="password" autocomplete="off"></div>
+                </div>
+
+                <div class="ssh-grid" style="margin-top:.8rem;">
+                    <div class="ssh-field"><label for="sudoPassword">sudo 密码（可选，用于磁盘 IO / Docker）</label><input id="sudoPassword" type="password" autocomplete="off"></div>
+                    <div class="ssh-field"><label for="expectedFingerprint">已确认的主机指纹（可选）</label><input id="expectedFingerprint" placeholder="SHA256:..."></div>
+                </div>
+                <div class="ssh-field" style="margin-top:.8rem;">
+                    <label for="extraCommand">补充排查命令（可选，原始输出写入详细报告）</label>
+                    <textarea id="extraCommand" style="min-height:70px;" placeholder="例如：ss -lntp、journalctl -u nginx --no-pager -n 200"></textarea>
+                </div>
+                <label class="pf-check" style="display:flex;align-items:center;gap:.4rem;margin-top:.4rem;font-size:.82rem;">
+                    <input type="checkbox" id="extraSudo"> <span>补充命令使用 sudo 执行</span>
+                </label>
+
+                <div class="ssh-actions">
+                    <button class="btn btn-primary" id="analyzeBtn" onclick="analyze()">开始分析</button>
+                    <span class="ssh-status" id="status"></span>
+                </div>
+                <p class="ssh-note" style="margin:.7rem 0 0;">只能采集固定诊断项，不提供任意命令执行。sudo 密码仅用于本次请求，不会保存。</p>
+            </section>
+
+            <section class="ssh-card ssh-hidden" id="resultCard">
+                <div class="ssh-section-title"><h2>最终结论</h2><span class="ssh-note" id="meta"></span></div>
+                <div class="ssh-conclusion" id="conclusion"></div>
+                <div class="ssh-warn ssh-hidden" id="warnings" style="margin-top:.8rem;"></div>
+                <div class="ssh-metrics" id="metrics" style="margin-top:.9rem;"></div>
+                <p class="ssh-note" id="fingerprintLine" style="margin-top:.8rem;"></p>
+            </section>
+
+            <section class="ssh-card ssh-hidden" id="detailsCard">
+                <div class="ssh-section-title"><h2>结构化结果</h2><span class="ssh-note">用于人工复核</span></div>
+                <details class="ssh-details" open><summary>CPU 占用进程</summary><div id="cpuTable"></div></details>
+                <details class="ssh-details"><summary>CPU 占用线程</summary><div id="threadTable"></div></details>
+                <details class="ssh-details"><summary>内存占用进程</summary><div id="memTable"></div></details>
+                <details class="ssh-details"><summary>磁盘 IO 进程</summary><div id="ioTable"></div></details>
+                <details class="ssh-details"><summary>Docker 容器</summary><div id="dockerTable"></div></details>
+                <details class="ssh-details"><summary>磁盘使用率</summary><div id="diskTable"></div></details>
+                <details class="ssh-details ssh-hidden" id="extraDetails"><summary>补充命令输出</summary><pre class="ssh-pre" id="extraOutput"></pre></details>
+            </section>
+
+            <section class="ssh-card ssh-hidden" id="reportCard">
+                <div class="ssh-section-title"><h2>详细报告（可粘贴给 AI 分析）</h2><button class="btn btn-small btn-outline ssh-copy" onclick="copyReport()">复制报告</button></div>
+                <pre class="ssh-pre" id="aiReport"></pre>
+            </section>
+        </div>
+    </main>
+</div>
+
+<script>
+    let lastReport = '';
+
+    function el(id) { return document.getElementById(id); }
+    function esc(value) {
+        return String(value === null || value === undefined ? '' : value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    function toggleAuth() {
+        const key = el('authType').value === 'key';
+        el('keyBox').classList.toggle('ssh-hidden', !key);
+        el('passwordBox').classList.toggle('ssh-hidden', key);
+    }
+    function setStatus(text, kind) {
+        const node = el('status');
+        node.textContent = text || '';
+        node.className = 'ssh-status' + (kind ? ' ' + kind : '');
+    }
+    function metric(label, value) {
+        return '<div class="ssh-metric"><span>' + esc(label) + '</span><b>' + esc(value) + '</b></div>';
+    }
+    function table(rows, columns) {
+        if (!rows || rows.length === 0) return '<p class="ssh-note">无数据（可能没有权限或远程命令不可用）。</p>';
+        let html = '<table class="ssh-table"><thead><tr>';
+        columns.forEach(column => { html += '<th>' + esc(column[0]) + '</th>'; });
+        html += '</tr></thead><tbody>';
+        rows.forEach(row => {
+            html += '<tr>';
+            columns.forEach(column => {
+                const value = typeof column[1] === 'function' ? column[1](row) : row[column[1]];
+                html += '<td>' + esc(value) + '</td>';
+            });
+            html += '</tr>';
+        });
+        return html + '</tbody></table>';
+    }
+    function fmt(value, digits) {
+        const number = Number(value);
+        return Number.isFinite(number) ? number.toFixed(digits === undefined ? 1 : digits) : '-';
+    }
+    function render(data) {
+        lastReport = data.ai_report || '';
+        el('resultCard').classList.remove('ssh-hidden');
+        el('detailsCard').classList.remove('ssh-hidden');
+        el('reportCard').classList.remove('ssh-hidden');
+        el('conclusion').textContent = data.conclusion || '（无结论）';
+        el('meta').textContent = data.host + ':' + data.port + ' · ' + data.collected_at;
+        const summary = data.summary || {};
+        el('metrics').innerHTML =
+            metric('CPU 使用率', fmt(summary.cpu_usage_percent, 1) + '%') +
+            metric('1 分钟负载', fmt(summary.load_1, 2) + ' / ' + (summary.cpu_count || 0) + ' 核') +
+            metric('内存使用率', fmt(summary.memory_used_percent, 1) + '%') +
+            metric('进程数', summary.process_count || 0) +
+            metric('CPU 占用最高', data.top_cpu && data.top_cpu[0] ? data.top_cpu[0].command : '无数据') +
+            metric('磁盘 IO 最高', data.top_io && data.top_io[0] ? data.top_io[0].command : '无数据');
+
+        const warnings = data.warnings || [];
+        if (warnings.length) {
+            el('warnings').classList.remove('ssh-hidden');
+            el('warnings').innerHTML = '<b>采集提示</b><ul>' + warnings.map(item => '<li>' + esc(item) + '</li>').join('') + '</ul>';
+        } else {
+            el('warnings').classList.add('ssh-hidden');
+        }
+        el('fingerprintLine').innerHTML = '主机指纹：<span class="ssh-fingerprint">' + esc(data.host_key_fingerprint || '未知') +
+            '</span> · ' + (data.host_key_verified ? '已验证' : '首次连接，未验证');
+
+        el('cpuTable').innerHTML = table(data.top_cpu, [
+            ['PID', 'pid'], ['程序', 'command'], ['CPU %', row => fmt(row.cpu_percent, 1)],
+            ['内存 %', row => fmt(row.memory_percent, 1)], ['常驻内存 KB', 'rss_kb']
+        ]);
+        el('threadTable').innerHTML = table(data.top_cpu_threads, [
+            ['进程 PID', 'pid'], ['线程 TID', 'tid'], ['程序', 'command'], ['CPU %', row => fmt(row.cpu_percent, 1)]
+        ]);
+        el('memTable').innerHTML = table(data.top_memory, [
+            ['PID', 'pid'], ['程序', 'command'], ['常驻内存 KB', 'rss_kb'], ['虚拟内存 KB', 'vsz_kb'], ['CPU %', row => fmt(row.cpu_percent, 1)]
+        ]);
+        el('ioTable').innerHTML = table(data.top_io, [
+            ['PID', 'pid'], ['程序', 'command'], ['读 KB/s', row => fmt(row.read_kb_s, 1)], ['写 KB/s', row => fmt(row.write_kb_s, 1)]
+        ]);
+        el('dockerTable').innerHTML = table(data.docker_containers, [
+            ['容器', 'name'], ['镜像', 'image'], ['状态', 'status'], ['CPU %', row => row.cpu_percent === null ? '-' : fmt(row.cpu_percent, 2)],
+            ['内存', row => row.memory_usage || '-'], ['内存 %', row => row.memory_percent === null ? '-' : fmt(row.memory_percent, 2)],
+            ['网络 IO', row => row.net_io || '-'], ['块设备 IO', row => row.block_io || '-']
+        ]);
+        el('diskTable').innerHTML = table(data.disks, [
+            ['文件系统', 'filesystem'], ['挂载点', 'mount'], ['总大小 KB', 'size_kb'], ['已用 KB', 'used_kb'], ['使用率', row => fmt(row.use_percent, 1) + '%']
+        ]);
+        if (data.extra_command) {
+            el('extraDetails').classList.remove('ssh-hidden');
+            el('extraDetails').open = false;
+            el('extraOutput').textContent = '命令：' + data.extra_command + '\n退出码：' + (data.extra_command_exit_code === null ? '无' : data.extra_command_exit_code) + '\n\n' + (data.extra_command_output || '');
+        } else {
+            el('extraDetails').classList.add('ssh-hidden');
+        }
+        el('aiReport').textContent = lastReport;
+    }
+    async function analyze() {
+        const button = el('analyzeBtn');
+        if (button.disabled) return;
+        button.disabled = true;
+        setStatus('正在连接并采集，请稍候…');
+        el('resultCard').classList.add('ssh-hidden');
+        el('detailsCard').classList.add('ssh-hidden');
+        el('reportCard').classList.add('ssh-hidden');
+        const payload = {
+            host: el('host').value.trim(),
+            port: Number(el('port').value) || 22,
+            username: el('username').value.trim(),
+            auth_type: el('authType').value,
+            password: el('authType').value === 'password' ? el('password').value : null,
+            private_key: el('authType').value === 'key' ? el('privateKey').value : null,
+            private_key_passphrase: el('authType').value === 'key' ? (el('passphrase').value || null) : null,
+            sudo_password: el('sudoPassword').value || null,
+            expected_host_key: el('expectedFingerprint').value.trim() || null,
+            extra_command: el('extraCommand').value.trim() || null,
+            extra_command_sudo: el('extraSudo').checked
+        };
+        try {
+            const response = await fetch('/api/ssh/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const body = await response.json();
+            if (!body.success) throw new Error(body.error || ('HTTP ' + response.status));
+            render(body.data);
+            setStatus('分析完成', 'ok');
+        } catch (error) {
+            setStatus(String(error && error.message ? error.message : error), 'error');
+        } finally {
+            button.disabled = false;
+        }
+    }
+    async function copyReport() {
+        if (!lastReport) return;
+        try {
+            await navigator.clipboard.writeText(lastReport);
+            setStatus('详细报告已复制', 'ok');
+        } catch (error) {
+            setStatus('复制失败，请手动选择报告内容复制', 'error');
+        }
+    }
+</script>
+</body>
+</html>

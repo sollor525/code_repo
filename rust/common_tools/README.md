@@ -21,6 +21,7 @@
 | 🧬 Base64 | 标准 / URL-safe 字母表，编码可选填充与换行，解码容错缺失填充并支持 hex 输出 |
 | 🧾 JSON | 格式化/压缩、排序键、转义 Unicode、结构统计；按键/值/JSONPath-lite 搜索，带节点访问上限 |
 | 📄 文档转换 | Markdown/HTML → 飞书文档 / Confluence 可粘贴的 Markdown、wiki、storage、HTML、纯文本；过滤危险链接与脚本 |
+| 🖥 远程主机分析 | SSH 连接 Linux 主机，采集 CPU / 内存 / 线程 / 磁盘 IO / Docker 占用，输出结构化数据、中文结论和可粘贴给 AI 的详细报告；支持密码 / 私钥认证、sudo 提权采集与主机指纹确认 |
 
 ## 架构
 
@@ -94,7 +95,7 @@ Host，并确保代理传递正确的 `Host`/`Origin`。
 ### 测试
 
 ```bash
-cd src-tauri && cargo test --no-default-features   # 应用逻辑（156 个）
+cd src-tauri && cargo test --no-default-features   # 应用逻辑（162 个）
 cd ../genpcap && cargo test                        # 29 个
 cd ../pcapflow && cargo test                       # 106 单测 + 26 集成
 ```
@@ -121,6 +122,7 @@ cd ../pcapflow && cargo test                       # 106 单测 + 26 集成
 | POST | `/api/base64/encode` · `/decode` | Base64 编解码 |
 | POST | `/api/json/format` · `/search` | JSON 格式化 / 搜索 |
 | POST | `/api/doc/convert` | Markdown/HTML 转文档粘贴格式 |
+| POST | `/api/ssh/analyze` | 远程 Linux 主机分析（JSON 连接参数，返回结构化数据、结论与 AI 报告） |
 
 命令行测试时先保存页面 Cookie：
 

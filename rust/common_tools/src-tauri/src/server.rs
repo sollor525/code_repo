@@ -98,6 +98,7 @@ const JSON_HTML: &str = include_str!("../../static/json.html");
 const PCAPEDIT_HTML: &str = include_str!("../../static/pcapedit.html");
 const DOC_HTML: &str = include_str!("../../static/doc.html");
 const PCAPFLOW_HTML: &str = include_str!("../../static/pcapflow.html");
+const SSH_HTML: &str = include_str!("../../static/ssh.html");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
 const API_MD: &str = include_str!("../../static/API.md");
 /// 内置示例 PCAP（真实 NPatch ACK 阻断抓包，来自 pcap_steam_anylizer 的 MIT 样本）
@@ -158,6 +159,7 @@ pub fn create_router() -> Router {
         .route("/pcapedit.html", get(|| async { Html(PCAPEDIT_HTML) }))
         .route("/doc.html", get(|| async { Html(DOC_HTML) }))
         .route("/pcapflow.html", get(|| async { Html(PCAPFLOW_HTML) }))
+        .route("/ssh.html", get(|| async { Html(SSH_HTML) }))
         .route("/samples/ack_rest1.pcap", get(serve_sample_pcap))
         .route("/samples/syn_scan.pcap", get(serve_scan_sample_pcap))
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -374,6 +376,7 @@ fn api_routes() -> Router {
         .nest("/doc", web_api::create_doc_routes())
         .nest("/pcapflow", web_api::create_pcapflow_routes())
         .nest("/pcapedit", web_api::create_pcapedit_routes())
+        .nest("/ssh", web_api::create_ssh_routes())
 }
 
 async fn health_check() -> impl IntoResponse {
@@ -421,7 +424,8 @@ async fn api_info() -> impl IntoResponse {
             "json": "/api/json",
             "doc": "/api/doc",
             "pcapflow": "/api/pcapflow",
-            "pcapedit": "/api/pcapedit"
+            "pcapedit": "/api/pcapedit",
+            "ssh": "/api/ssh"
         }),
         description: "A collection of common utility tools for developers".to_string(),
     })
@@ -445,6 +449,7 @@ async fn serve_static_file(Path(file_path): Path<String>) -> Response {
         "pcapedit.html" => Some(PCAPEDIT_HTML),
         "doc.html" => Some(DOC_HTML),
         "pcapflow.html" => Some(PCAPFLOW_HTML),
+        "ssh.html" => Some(SSH_HTML),
         _ => None,
     };
 
