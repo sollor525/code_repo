@@ -118,6 +118,74 @@ pub struct DiskUsage {
     pub use_percent: f32,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CompromiseFinding {
+    /// high / medium / low
+    pub severity: String,
+    pub category: String,
+    pub title: String,
+    pub evidence: String,
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct NetworkConnection {
+    pub protocol: String,
+    pub local: String,
+    pub remote: String,
+    pub state: String,
+    pub process: String,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SuspiciousProcess {
+    pub pid: u32,
+    pub ppid: u32,
+    pub user: String,
+    pub exe: String,
+    pub cwd: String,
+    pub command: String,
+    pub tracer_pid: u32,
+    pub ld_preload: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PersistenceEntry {
+    pub kind: String,
+    pub location: String,
+    pub content: String,
+    pub severity: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AccountEntry {
+    pub username: String,
+    pub uid: u32,
+    pub shell: String,
+    pub issue: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CompromiseAnalysis {
+    /// 高 / 中 / 低 / 无法判断
+    pub risk_level: String,
+    pub score: u32,
+    pub findings: Vec<CompromiseFinding>,
+    pub network_connections: Vec<NetworkConnection>,
+    pub suspicious_processes: Vec<SuspiciousProcess>,
+    pub persistence: Vec<PersistenceEntry>,
+    pub accounts: Vec<AccountEntry>,
+    pub suid_files: Vec<String>,
+    pub service_versions: Vec<String>,
+    pub login_summary: Vec<String>,
+    pub hidden_processes: Vec<u32>,
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SshAnalysis {
     pub host: String,
@@ -133,6 +201,8 @@ pub struct SshAnalysis {
     pub top_io: Vec<IoUsage>,
     pub docker_containers: Vec<DockerContainer>,
     pub disks: Vec<DiskUsage>,
+    /// 失陷排查结果（仅根据常见痕迹和启发式规则，不替代人工取证）
+    pub compromise: CompromiseAnalysis,
     /// 可选补充命令及其原始输出
     pub extra_command: Option<String>,
     pub extra_command_output: Option<String>,
@@ -249,6 +319,7 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
     let top_io = collector.collect_top_io().await;
     let docker_containers = collector.collect_docker().await;
     let disks = collector.collect_disks().await;
+    let compromise = collector.collect_compromise().await;
     let extra_command = request
         .extra_command
         .as_deref()
@@ -275,6 +346,7 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
         &top_io,
         &docker_containers,
         &disks,
+        &compromise,
     );
     let mut analysis = SshAnalysis {
         host: request.host,
@@ -290,6 +362,7 @@ pub async fn analyze(request: SshAnalyzeRequest) -> Result<SshAnalysis, String> 
         top_io,
         docker_containers,
         disks,
+        compromise,
         extra_command,
         extra_command_output,
         extra_command_exit_code,
@@ -569,6 +642,320 @@ impl Collector {
         self.warnings
             .push("无法采集磁盘使用率（df 不可用）".to_string());
         Vec::new()
+    }
+
+    async fn collect_compromise(&mut self) -> CompromiseAnalysis {
+        let mut analysis = CompromiseAnalysis::default();
+
+        let network = self
+            .collect_with_optional_sudo("ss -H -tunap 2>/dev/null || netstat -tunap 2>/dev/null")
+            .await;
+        if let Some(stdout) = network {
+            analysis.network_connections = parse_network_connections(&stdout);
+            for connection in &analysis.network_connections {
+                let suspicious_port = connection
+                    .remote
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok())
+                    .map(is_suspicious_port)
+                    .unwrap_or(false);
+                if connection.state.contains("ESTAB") && suspicious_port {
+                    analysis.findings.push(CompromiseFinding {
+                        severity: "high".to_string(),
+                        category: "网络".to_string(),
+                        title: "发现连接到可疑端口的已建立连接".to_string(),
+                        evidence: format!(
+                            "{} {} -> {}（进程：{}）",
+                            connection.protocol,
+                            connection.local,
+                            connection.remote,
+                            connection.process
+                        ),
+                        recommendation:
+                            "核实该外联是否为业务所需；如非业务流量，保留证据后隔离主机并阻断出站。"
+                                .to_string(),
+                    });
+                }
+            }
+        } else {
+            analysis
+                .notes
+                .push("无法读取网络连接：ss/netstat 不可用或无权限".to_string());
+        }
+
+        let process_script = "for d in /proc/[0-9]*; do p=${d##*/}; [ -r \"$d/cmdline\" ] || continue; exe=$(readlink -f \"$d/exe\" 2>/dev/null || echo '-'); cwd=$(readlink -f \"$d/cwd\" 2>/dev/null || echo '-'); cmd=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null); ppid=$(awk '{print $4}' \"$d/stat\" 2>/dev/null); user=$(stat -c %U \"$d\" 2>/dev/null); tracer=$(awk '/TracerPid:/{print $2}' \"$d/status\" 2>/dev/null); preload=$(tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep '^LD_PRELOAD=' | head -1); printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' \"$p\" \"$ppid\" \"$user\" \"$exe\" \"$cwd\" \"$cmd\" \"$tracer\" \"$preload\"; done";
+        if let Some(stdout) = self.collect_with_optional_sudo(process_script).await {
+            analysis.suspicious_processes = parse_suspicious_processes(&stdout);
+            for process in &analysis.suspicious_processes {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "high".to_string(),
+                    category: "进程".to_string(),
+                    title: "发现路径或命令行异常的进程".to_string(),
+                    evidence: format!(
+                        "PID {}（父进程 {}，用户 {}）：{}；exe={}；cwd={}；TracerPid={}；LD_PRELOAD={}",
+                        process.pid,
+                        process.ppid,
+                        process.user,
+                        process.command,
+                        process.exe,
+                        process.cwd,
+                        process.tracer_pid,
+                        process.ld_preload
+                    ),
+                    recommendation:
+                        "先保留进程、网络连接和文件证据，再确认是否恶意；不要直接重启丢失内存证据。"
+                            .to_string(),
+                });
+            }
+        } else {
+            analysis
+                .notes
+                .push("无法读取进程可执行路径：/proc 或 shell 工具不可用".to_string());
+        }
+        self.collect_hidden_process_evidence(&mut analysis).await;
+        self.collect_container_risks(&mut analysis).await;
+        self.collect_service_versions(&mut analysis).await;
+
+        if let Some(stdout) = self
+            .collect_with_optional_sudo(
+                "awk -F: '$3==0 {printf \"%s\\037%s\\037%s\\n\", $1, $3, $7}' /etc/passwd",
+            )
+            .await
+        {
+            analysis.accounts = parse_accounts(&stdout);
+            if analysis.accounts.len() > 1 {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "high".to_string(),
+                    category: "账号".to_string(),
+                    title: "发现多个 UID 为 0 的账号".to_string(),
+                    evidence: analysis
+                        .accounts
+                        .iter()
+                        .map(|account| format!("{}（{}）", account.username, account.shell))
+                        .collect::<Vec<_>>()
+                        .join("、"),
+                    recommendation:
+                        "确认额外 UID 0 账号是否由管理员创建；非预期账号应冻结并检查登录记录。"
+                            .to_string(),
+                });
+            }
+        }
+        if let Some(stdout) = self
+            .collect_with_optional_sudo(
+                "grep -R -h 'NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null",
+            )
+            .await
+        {
+            let lines: Vec<&str> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            if !lines.is_empty() {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "medium".to_string(),
+                    category: "权限".to_string(),
+                    title: "sudoers 中存在免密码提权配置".to_string(),
+                    evidence: lines.into_iter().take(10).collect::<Vec<_>>().join("；"),
+                    recommendation: "核实免密码 sudo 是否为业务需要；非必要应移除。".to_string(),
+                });
+            }
+        }
+
+        let persistence_script = "echo '###CRON'; (crontab -l 2>/dev/null; cat /etc/crontab 2>/dev/null; for f in /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/* /var/spool/cron/*; do [ -f \"$f\" ] && { echo \"=== $f\"; cat \"$f\"; }; done) 2>/dev/null | grep -v '^#' | grep -v '^$' | head -80; echo '###SYSTEMD'; systemctl list-unit-files --type=service --state=enabled --no-pager --no-legend 2>/dev/null | head -30; echo '###RC'; cat /etc/rc.local /etc/rc.d/rc.local 2>/dev/null; echo '###PRELOAD'; cat /etc/ld.so.preload 2>/dev/null; echo '###AUTHKEYS'; find /root /home -maxdepth 4 -path '*/.ssh/authorized_keys' -type f -print 2>/dev/null | head -20";
+        if let Some(stdout) = self.collect_with_optional_sudo(persistence_script).await {
+            parse_persistence(&stdout, &mut analysis);
+        } else {
+            analysis
+                .notes
+                .push("无法读取持久化配置：权限不足或相关命令不可用".to_string());
+        }
+
+        if let Some(stdout) = self
+            .collect_with_optional_sudo(
+                "find /tmp /var/tmp /dev/shm /home /root -xdev -type f -perm -4000 -print 2>/dev/null | head -50",
+            )
+            .await
+        {
+            analysis.suid_files = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !analysis.suid_files.is_empty() {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "high".to_string(),
+                    category: "文件".to_string(),
+                    title: "在临时目录或用户目录发现 SUID 文件".to_string(),
+                    evidence: analysis.suid_files.join("；"),
+                    recommendation: "记录文件哈希和权限，确认来源；临时目录中的 SUID 文件通常高度可疑。".to_string(),
+                });
+            }
+        }
+
+        if let Some(stdout) = self
+            .collect_with_optional_sudo(
+                "grep -h 'Failed password' /var/log/auth.log /var/log/secure 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"from\") print $(i+1)}' | sort | uniq -c | sort -nr | head -10",
+            )
+            .await
+        {
+            let top: Vec<&str> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if !top.is_empty() {
+                analysis
+                    .login_summary
+                    .push(format!("失败登录来源（前 10）：{}", top.join("；")));
+                let total: u64 = top
+                    .iter()
+                    .filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+                    .sum();
+                if total >= 100 {
+                    analysis.findings.push(CompromiseFinding {
+                        severity: "medium".to_string(),
+                        category: "登录".to_string(),
+                        title: "存在大量 SSH 失败登录".to_string(),
+                        evidence: format!("前 10 个来源合计 {} 次失败登录", total),
+                        recommendation: "核对是否为暴力破解；结合成功登录记录判断是否已失陷。".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(stdout) = self
+            .collect_with_optional_sudo(
+                "last -a -F -n 10 2>/dev/null; echo '###LASTB'; lastb -a -F -n 10 2>/dev/null",
+            )
+            .await
+        {
+            for line in stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(20)
+            {
+                analysis.login_summary.push(line.to_string());
+            }
+        }
+
+        finalize_compromise(analysis)
+    }
+
+    async fn collect_hidden_process_evidence(&mut self, analysis: &mut CompromiseAnalysis) {
+        let command = "echo '###PS'; ps -e -o pid= 2>/dev/null; echo '###PROC'; ls /proc 2>/dev/null | grep '^[0-9][0-9]*$'";
+        let first = self.collect_with_optional_sudo(command).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let second = self.collect_with_optional_sudo(command).await;
+        let (Some(first), Some(second)) = (first, second) else {
+            analysis
+                .notes
+                .push("无法完成 ps 与 /proc 的隐藏进程对比（命令不可用）".to_string());
+            return;
+        };
+        let (first_ps, first_proc) = parse_pid_sets(&first);
+        let (second_ps, second_proc) = parse_pid_sets(&second);
+        if first_ps.is_empty() || first_proc.is_empty() {
+            analysis
+                .notes
+                .push("ps 或 /proc 进程列表为空，无法进行隐藏进程对比".to_string());
+            return;
+        }
+        let mut hidden: Vec<u32> = first_proc
+            .difference(&first_ps)
+            .copied()
+            .filter(|pid| second_proc.contains(pid) && !second_ps.contains(pid))
+            .collect();
+        hidden.sort_unstable();
+        hidden.dedup();
+        if hidden.is_empty() {
+            analysis.notes.push(
+                "ps 与 /proc 进程对比未发现持续差异（该方法不能证明绝对没有隐藏进程）".to_string(),
+            );
+            return;
+        }
+        hidden.truncate(100);
+        analysis.hidden_processes = hidden.clone();
+        analysis.findings.push(CompromiseFinding {
+            severity: "high".to_string(),
+            category: "进程".to_string(),
+            title: "ps 与 /proc 进程列表存在持续差异".to_string(),
+            evidence: format!(
+                "以下 PID 存在于 /proc 但未出现在 ps 输出中（连续两次）：{}",
+                hidden
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            recommendation:
+                "可能存在隐藏进程或 ps 被替换；保留 /proc 证据并用只读工具复核，不要直接重启。"
+                    .to_string(),
+        });
+    }
+
+    async fn collect_container_risks(&mut self, analysis: &mut CompromiseAnalysis) {
+        let command = "for id in $(docker ps -q 2>/dev/null); do docker inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{json .HostConfig.Binds}}|{{json .HostConfig.CapAdd}}' \"$id\" 2>/dev/null; done";
+        let output = self.collect_with_optional_sudo(command).await;
+        let Some(stdout) = output else {
+            return;
+        };
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.splitn(4, '|').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let name = parts[0].trim();
+            let privileged = parts[1].trim();
+            let binds = parts[2];
+            let caps = parts[3];
+            if privileged == "true" {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "high".to_string(),
+                    category: "容器".to_string(),
+                    title: "发现特权容器".to_string(),
+                    evidence: format!("容器 {} 使用 privileged 模式", name),
+                    recommendation:
+                        "核实是否为业务需要；特权容器可访问宿主机设备，存在容器逃逸风险。"
+                            .to_string(),
+                });
+            }
+            if binds.contains("/var/run/docker.sock") || binds.contains("/run/docker.sock") {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "high".to_string(),
+                    category: "容器".to_string(),
+                    title: "容器挂载了 Docker 控制套接字".to_string(),
+                    evidence: format!("容器 {} 的 Binds 包含 docker.sock：{}", name, binds),
+                    recommendation:
+                        "挂载 Docker 套接字等同于宿主机 root 权限，需确认业务必要性并限制。"
+                            .to_string(),
+                });
+            }
+            if caps.contains("SYS_ADMIN") || caps.contains("SYS_PTRACE") {
+                analysis.findings.push(CompromiseFinding {
+                    severity: "medium".to_string(),
+                    category: "容器".to_string(),
+                    title: "容器具有高风险内核能力".to_string(),
+                    evidence: format!("容器 {} 的 CapAdd：{}", name, caps),
+                    recommendation: "核查该能力是否必要；SYS_ADMIN/SYS_PTRACE 会显著扩大逃逸面。"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    async fn collect_service_versions(&mut self, analysis: &mut CompromiseAnalysis) {
+        let command = "for c in 'sshd -V' 'nginx -v' 'httpd -v' 'redis-server --version' 'mysqld --version' 'php -v' 'java -version' 'docker --version'; do out=$(sh -c \"$c\" 2>&1 | head -1); [ -n \"$out\" ] && echo \"$out\"; done";
+        if let Some(stdout) = self.collect_with_optional_sudo(command).await {
+            analysis.service_versions = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(20)
+                .map(str::to_string)
+                .collect();
+        }
     }
 
     async fn run_extra_command(&mut self, command: &str, sudo: bool) -> (String, Option<u32>) {
@@ -1002,6 +1389,355 @@ fn parse_size_kb(value: &str) -> u64 {
     }
 }
 
+fn parse_network_connections(text: &str) -> Vec<NetworkConnection> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let protocol = parts[0];
+        if !protocol.starts_with("tcp") && !protocol.starts_with("udp") {
+            continue;
+        }
+        // ss -H：proto state recvq sendq local peer process...
+        // netstat -tunap：proto recvq sendq local peer state pid/program
+        let netstat = parts.get(1) == Some(&"0") && parts.get(2) == Some(&"0");
+        let (state, local, remote, process_field) = if netstat {
+            (
+                parts.get(5).copied().unwrap_or(""),
+                parts.get(3).copied().unwrap_or(""),
+                parts.get(4).copied().unwrap_or(""),
+                parts
+                    .get(6..)
+                    .map(|rest| rest.join(" "))
+                    .unwrap_or_default(),
+            )
+        } else {
+            (
+                parts.get(1).copied().unwrap_or(""),
+                parts.get(4).copied().unwrap_or(""),
+                parts.get(5).copied().unwrap_or(""),
+                parts
+                    .get(6..)
+                    .map(|rest| rest.join(" "))
+                    .unwrap_or_default(),
+            )
+        };
+        let pid = process_field
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| {
+                // netstat 的进程列：123/sshd
+                process_field
+                    .split('/')
+                    .next()
+                    .filter(|value| value.chars().all(|c| c.is_ascii_digit()))
+                    .and_then(|value| value.parse::<u32>().ok())
+            });
+        rows.push(NetworkConnection {
+            protocol: protocol.to_string(),
+            local: local.to_string(),
+            remote: remote.to_string(),
+            state: state.to_string(),
+            process: process_field,
+            pid,
+        });
+        if rows.len() >= 100 {
+            break;
+        }
+    }
+    rows
+}
+fn is_suspicious_port(port: u16) -> bool {
+    matches!(
+        port,
+        4444 | 5555 | 6666 | 7777 | 8888 | 9999 | 12345 | 31337
+    )
+}
+
+fn parse_pid_sets(
+    text: &str,
+) -> (
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<u32>,
+) {
+    let mut ps = std::collections::BTreeSet::new();
+    let mut proc = std::collections::BTreeSet::new();
+    let mut section = "";
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "###PS" {
+            section = "ps";
+            continue;
+        }
+        if line == "###PROC" {
+            section = "proc";
+            continue;
+        }
+        if let Ok(pid) = line.parse::<u32>() {
+            if section == "ps" {
+                ps.insert(pid);
+            } else if section == "proc" {
+                proc.insert(pid);
+            }
+        }
+    }
+    (ps, proc)
+}
+
+fn parse_suspicious_processes(text: &str) -> Vec<SuspiciousProcess> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\u{1f}').collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let pid = fields[0].trim().parse::<u32>().unwrap_or(0);
+        if pid == 0 {
+            continue;
+        }
+        let exe = fields[3].trim().to_string();
+        let cwd = fields[4].trim().to_string();
+        let command = fields[5].trim().to_string();
+        let tracer_pid = fields[6].trim().parse::<u32>().unwrap_or(0);
+        let ld_preload = fields[7].trim().to_string();
+        let lower = format!("{} {} {}", exe, cwd, command).to_ascii_lowercase();
+        let mut reasons = Vec::new();
+        if exe.starts_with("/tmp/")
+            || exe.starts_with("/var/tmp/")
+            || exe.starts_with("/dev/shm/")
+            || cwd.starts_with("/tmp/")
+            || cwd.starts_with("/var/tmp/")
+            || cwd.starts_with("/dev/shm/")
+        {
+            reasons.push("可执行文件或工作目录位于临时目录".to_string());
+        }
+        if exe.contains("(deleted)") {
+            reasons.push("可执行文件已被删除".to_string());
+        }
+        let patterns = [
+            "xmrig",
+            "minerd",
+            "kdevtmpfsi",
+            "kinsing",
+            "gsocket",
+            "nc -e",
+            "ncat",
+            "socat",
+            "/dev/tcp",
+            "bash -i",
+            "base64 -d",
+            "curl ",
+            "wget ",
+        ];
+        if let Some(pattern) = patterns.iter().find(|pattern| lower.contains(**pattern)) {
+            reasons.push(format!("命令行包含可疑特征：{}", pattern));
+        }
+        if exe.is_empty() || exe == "-" {
+            reasons.push("无法读取可执行文件路径".to_string());
+        }
+        if tracer_pid > 0 {
+            reasons.push(format!("进程正被 PID {} 跟踪（TracerPid）", tracer_pid));
+        }
+        if !ld_preload.is_empty() {
+            reasons.push("进程环境变量包含 LD_PRELOAD".to_string());
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        rows.push(SuspiciousProcess {
+            pid,
+            ppid: fields[1].trim().parse().unwrap_or(0),
+            user: fields[2].trim().to_string(),
+            exe,
+            cwd,
+            command,
+            tracer_pid,
+            ld_preload,
+            reasons,
+        });
+        if rows.len() >= 50 {
+            break;
+        }
+    }
+    rows
+}
+
+fn parse_accounts(text: &str) -> Vec<AccountEntry> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\u{1f}').collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let username = fields[0].trim().to_string();
+        let uid = fields[1].trim().parse::<u32>().unwrap_or(u32::MAX);
+        if uid != 0 {
+            continue;
+        }
+        rows.push(AccountEntry {
+            username: username.clone(),
+            uid,
+            shell: fields[2].trim().to_string(),
+            issue: if username == "root" {
+                "系统默认 root 账号".to_string()
+            } else {
+                "额外的 UID 0 账号".to_string()
+            },
+            severity: if username == "root" {
+                "low".to_string()
+            } else {
+                "high".to_string()
+            },
+        });
+    }
+    rows
+}
+
+fn parse_persistence(text: &str, analysis: &mut CompromiseAnalysis) {
+    let mut section = "";
+    let mut current_file = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "###CRON" {
+            section = "cron";
+            continue;
+        }
+        if line == "###SYSTEMD" {
+            section = "systemd";
+            continue;
+        }
+        if line == "###RC" {
+            section = "rc";
+            continue;
+        }
+        if line == "###PRELOAD" {
+            section = "preload";
+            continue;
+        }
+        if line == "###AUTHKEYS" {
+            section = "authkeys";
+            continue;
+        }
+        if line.is_empty() || line == "###LASTB" {
+            continue;
+        }
+        match section {
+            "cron" => {
+                if line.starts_with("===") {
+                    current_file = line.trim_start_matches("===").trim().to_string();
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                let suspicious = [
+                    "/tmp/",
+                    "/var/tmp/",
+                    "/dev/shm/",
+                    "curl ",
+                    "wget ",
+                    "base64",
+                    "bash -i",
+                    "nc ",
+                    "python -c",
+                    "perl -e",
+                ]
+                .iter()
+                .any(|pattern| lower.contains(pattern));
+                if suspicious {
+                    analysis.persistence.push(PersistenceEntry {
+                        kind: "定时任务".to_string(),
+                        location: if current_file.is_empty() {
+                            "crontab".to_string()
+                        } else {
+                            current_file.clone()
+                        },
+                        content: line.to_string(),
+                        severity: "high".to_string(),
+                        reason: "定时任务中包含下载、临时目录或命令执行特征".to_string(),
+                    });
+                }
+            }
+            "systemd" => {
+                // 只保留服务名，数量较多时由结论提示人工复核。
+            }
+            "rc" => {
+                let lower = line.to_ascii_lowercase();
+                if !line.starts_with('#')
+                    && ["curl", "wget", "/tmp/", "/dev/shm/", "bash -i"]
+                        .iter()
+                        .any(|pattern| lower.contains(pattern))
+                {
+                    analysis.persistence.push(PersistenceEntry {
+                        kind: "开机启动".to_string(),
+                        location: "/etc/rc.local".to_string(),
+                        content: line.to_string(),
+                        severity: "high".to_string(),
+                        reason: "开机启动脚本包含下载或命令执行特征".to_string(),
+                    });
+                }
+            }
+            "preload" => {
+                analysis.persistence.push(PersistenceEntry {
+                    kind: "动态链接库预加载".to_string(),
+                    location: "/etc/ld.so.preload".to_string(),
+                    content: line.to_string(),
+                    severity: "high".to_string(),
+                    reason: "ld.so.preload 会在所有进程加载前注入动态库".to_string(),
+                });
+            }
+            "authkeys" => {
+                analysis
+                    .notes
+                    .push(format!("发现 SSH 授权公钥文件：{}", line));
+            }
+            _ => {}
+        }
+        if analysis.persistence.len() >= 30 {
+            break;
+        }
+    }
+    for entry in &analysis.persistence {
+        analysis.findings.push(CompromiseFinding {
+            severity: entry.severity.clone(),
+            category: "持久化".to_string(),
+            title: format!("发现可疑{}", entry.kind),
+            evidence: format!("{}：{}", entry.location, entry.content),
+            recommendation:
+                "确认该配置是否由管理员创建；非预期项应备份后移除，并检查同一时间段的登录记录。"
+                    .to_string(),
+        });
+    }
+}
+
+fn finalize_compromise(mut analysis: CompromiseAnalysis) -> CompromiseAnalysis {
+    for finding in &analysis.findings {
+        analysis.score += match finding.severity.as_str() {
+            "high" => 30,
+            "medium" => 10,
+            _ => 3,
+        };
+    }
+    analysis.risk_level = if analysis.score >= 60 {
+        "高".to_string()
+    } else if analysis.score >= 20 {
+        "中".to_string()
+    } else if analysis.score > 0 {
+        "低".to_string()
+    } else {
+        "未发现明显异常".to_string()
+    };
+    if analysis.findings.len() > 50 {
+        analysis.findings.truncate(50);
+    }
+    analysis
+        .notes
+        .push("失陷分析基于常见痕迹和启发式规则，只能作为排查线索，不能替代人工取证。".to_string());
+    analysis
+}
+
 fn build_conclusion(
     summary: &SystemSummary,
     top_cpu: &[ProcessUsage],
@@ -1010,6 +1746,7 @@ fn build_conclusion(
     top_io: &[IoUsage],
     docker: &[DockerContainer],
     disks: &[DiskUsage],
+    compromise: &CompromiseAnalysis,
 ) -> String {
     let mut lines = Vec::new();
     if !summary.hostname.is_empty() {
@@ -1099,6 +1836,29 @@ fn build_conclusion(
     if load_per_core >= 1.5 {
         lines.push("注意：每核负载已超过 1.5，CPU 可能存在排队。".to_string());
     }
+    let high = compromise
+        .findings
+        .iter()
+        .filter(|finding| finding.severity == "high")
+        .count();
+    let medium = compromise
+        .findings
+        .iter()
+        .filter(|finding| finding.severity == "medium")
+        .count();
+    if high > 0 {
+        lines.push(format!(
+            "失陷排查发现 {} 个高危、{} 个中危线索（风险等级：{}），请优先核实。",
+            high, medium, compromise.risk_level
+        ));
+    } else if medium > 0 {
+        lines.push(format!(
+            "失陷排查发现 {} 个中危线索（风险等级：{}），建议人工复核。",
+            medium, compromise.risk_level
+        ));
+    } else {
+        lines.push("失陷排查未发现明显异常，但不能据此排除失陷。".to_string());
+    }
     lines.join("\n")
 }
 
@@ -1130,6 +1890,28 @@ fn build_ai_report(analysis: &SshAnalysis) -> String {
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "无".to_string()),
             analysis.extra_command_output.as_deref().unwrap_or("")
+        ));
+    }
+    report.push_str("\n\n## 失陷分析\n\n");
+    report.push_str(&format!(
+        "风险等级：{}；评分：{}；线索：{} 条\n\n",
+        analysis.compromise.risk_level,
+        analysis.compromise.score,
+        analysis.compromise.findings.len()
+    ));
+    for finding in &analysis.compromise.findings {
+        report.push_str(&format!(
+            "- [{}] {}：{}（证据：{}）\n",
+            finding.severity, finding.category, finding.title, finding.evidence
+        ));
+    }
+    if !analysis.compromise.network_connections.is_empty() {
+        report.push_str(&format!(
+            "\n网络连接：{} 条；可疑进程：{} 个；持久化线索：{} 条；账号记录：{} 条。\n",
+            analysis.compromise.network_connections.len(),
+            analysis.compromise.suspicious_processes.len(),
+            analysis.compromise.persistence.len(),
+            analysis.compromise.accounts.len()
         ));
     }
     report.push_str("\n\n## 结构化数据（JSON）\n\n```json\n");
@@ -1231,6 +2013,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_compromise_network_and_findings() {
+        let ss = "tcp ESTAB 0 0 10.0.0.1:22 203.0.113.9:4444 users:((\"bash\",pid=4321,fd=3))\n";
+        let rows = parse_network_connections(ss);
+        assert_eq!(rows[0].state, "ESTAB");
+        assert_eq!(rows[0].remote, "203.0.113.9:4444");
+        assert_eq!(rows[0].pid, Some(4321));
+
+        let netstat = "tcp 0 0 127.0.0.1:22 0.0.0.0:* LISTEN 123/sshd\n";
+        let rows = parse_network_connections(netstat);
+        assert_eq!(rows[0].local, "127.0.0.1:22");
+        assert_eq!(rows[0].state, "LISTEN");
+        assert_eq!(rows[0].pid, Some(123));
+
+        let mut analysis = CompromiseAnalysis {
+            findings: vec![CompromiseFinding {
+                severity: "high".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        analysis = finalize_compromise(analysis);
+        assert_eq!(analysis.risk_level, "中");
+    }
+
+    #[test]
+    fn parses_hidden_process_diff_and_tracer() {
+        let text = "###PS\n1\n2\n###PROC\n1\n2\n3\n4\n";
+        let (ps, proc) = parse_pid_sets(text);
+        assert!(ps.contains(&1));
+        assert!(proc.contains(&4));
+        let row = "123\u{1f}1\u{1f}root\u{1f}/tmp/x\u{1f}/\u{1f}sh -c x\u{1f}456\u{1f}LD_PRELOAD=/tmp/x.so\n";
+        let rows = parse_suspicious_processes(row);
+        assert_eq!(rows[0].tracer_pid, 456);
+        assert!(rows[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("临时目录")));
+    }
+
+    #[test]
     fn conclusion_mentions_top_consumers() {
         let summary = SystemSummary {
             hostname: "test".to_string(),
@@ -1254,6 +2076,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &CompromiseAnalysis::default(),
         );
         assert!(conclusion.contains("java"));
         assert!(conclusion.contains("85%"));

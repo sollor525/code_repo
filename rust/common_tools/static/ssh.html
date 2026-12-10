@@ -106,7 +106,7 @@
                     <button class="btn btn-primary" id="analyzeBtn" onclick="analyze()">开始分析</button>
                     <span class="ssh-status" id="status"></span>
                 </div>
-                <p class="ssh-note" style="margin:.7rem 0 0;">只能采集固定诊断项，不提供任意命令执行。sudo 密码仅用于本次请求，不会保存。</p>
+                <p class="ssh-note" style="margin:.7rem 0 0;">默认只执行固定的只读采集项；补充命令会按你输入的内容在远程执行，请自行确认其影响。sudo 密码仅用于本次请求，不会保存。</p>
             </section>
 
             <section class="ssh-card ssh-hidden" id="resultCard">
@@ -115,6 +115,16 @@
                 <div class="ssh-warn ssh-hidden" id="warnings" style="margin-top:.8rem;"></div>
                 <div class="ssh-metrics" id="metrics" style="margin-top:.9rem;"></div>
                 <p class="ssh-note" id="fingerprintLine" style="margin-top:.8rem;"></p>
+            </section>
+
+            <section class="ssh-card ssh-hidden" id="compromiseCard">
+                <div class="ssh-section-title"><h2>失陷分析</h2><span class="ssh-note" id="compromiseRisk"></span></div>
+                <div id="compromiseFindings"></div>
+                <details class="ssh-details" open><summary>可疑网络连接</summary><div id="compromiseNetwork"></div></details>
+                <details class="ssh-details"><summary>可疑进程</summary><div id="compromiseProcesses"></div></details>
+                <details class="ssh-details"><summary>持久化线索</summary><div id="compromisePersistence"></div></details>
+                <details class="ssh-details"><summary>账号与登录</summary><div id="compromiseAccounts"></div></details>
+                <details class="ssh-details"><summary>SUID 文件与采集说明</summary><div id="compromiseNotes"></div></details>
             </section>
 
             <section class="ssh-card ssh-hidden" id="detailsCard">
@@ -177,9 +187,47 @@
         const number = Number(value);
         return Number.isFinite(number) ? number.toFixed(digits === undefined ? 1 : digits) : '-';
     }
+    function renderCompromise(compromise) {
+        const severityBadge = { high: '高危', medium: '中危', low: '低危' };
+        const findings = compromise.findings || [];
+        el('compromiseRisk').innerHTML = '风险等级：<b>' + esc(compromise.risk_level || '未判断') +
+            '</b> · 评分 ' + (compromise.score || 0) + ' · 线索 ' + findings.length + ' 条';
+        if (findings.length === 0) {
+            el('compromiseFindings').innerHTML = '<p class="ssh-note">未发现明显异常线索。该结论不能替代人工取证。</p>';
+        } else {
+            el('compromiseFindings').innerHTML = table(findings, [
+                ['级别', row => severityBadge[row.severity] || esc(row.severity)],
+                ['类别', 'category'], ['线索', 'title'], ['证据', 'evidence'], ['建议', 'recommendation']
+            ]);
+        }
+        el('compromiseNetwork').innerHTML = table(compromise.network_connections, [
+            ['协议', 'protocol'], ['本地', 'local'], ['远端', 'remote'], ['状态', 'state'], ['进程 / PID', row => row.process || '-']
+        ]);
+        el('compromiseProcesses').innerHTML = table(compromise.suspicious_processes, [
+            ['PID', 'pid'], ['父 PID', 'ppid'], ['用户', 'user'], ['exe', 'exe'], ['cwd', 'cwd'],
+            ['命令行', 'command'], ['原因', row => (row.reasons || []).join('；')]
+        ]);
+        el('compromisePersistence').innerHTML = table(compromise.persistence, [
+            ['类型', 'kind'], ['位置', 'location'], ['内容', 'content'], ['级别', 'severity'], ['原因', 'reason']
+        ]);
+        el('compromiseAccounts').innerHTML = table(compromise.accounts, [
+            ['账号', 'username'], ['UID', 'uid'], ['Shell', 'shell'], ['问题', 'issue'], ['级别', 'severity']
+        ]);
+        const notes = [];
+        (compromise.suid_files || []).forEach(file => notes.push('SUID 文件：' + file));
+        (compromise.hidden_processes || []).forEach(pid => notes.push('疑似隐藏进程 PID：' + pid));
+        (compromise.service_versions || []).forEach(item => notes.push('服务版本：' + item));
+        (compromise.login_summary || []).forEach(item => notes.push('登录记录：' + item));
+        (compromise.notes || []).forEach(note => notes.push(note));
+        el('compromiseNotes').innerHTML = notes.length
+            ? '<ul class="ssh-note">' + notes.map(note => '<li>' + esc(note) + '</li>').join('') + '</ul>'
+            : '<p class="ssh-note">无额外说明。</p>';
+    }
+
     function render(data) {
         lastReport = data.ai_report || '';
         el('resultCard').classList.remove('ssh-hidden');
+        el('compromiseCard').classList.remove('ssh-hidden');
         el('detailsCard').classList.remove('ssh-hidden');
         el('reportCard').classList.remove('ssh-hidden');
         el('conclusion').textContent = data.conclusion || '（无结论）';
@@ -202,6 +250,8 @@
         }
         el('fingerprintLine').innerHTML = '主机指纹：<span class="ssh-fingerprint">' + esc(data.host_key_fingerprint || '未知') +
             '</span> · ' + (data.host_key_verified ? '已验证' : '首次连接，未验证');
+
+        renderCompromise(data.compromise || {});
 
         el('cpuTable').innerHTML = table(data.top_cpu, [
             ['PID', 'pid'], ['程序', 'command'], ['CPU %', row => fmt(row.cpu_percent, 1)],

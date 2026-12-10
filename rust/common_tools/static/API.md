@@ -82,6 +82,7 @@
 | `top_memory` | 内存占用进程排行（RSS/VSZ） |
 | `top_io` | 磁盘 IO 进程排行（读/写 KB/s，通常需要 sudo） |
 | `docker_containers` | 容器 ID、名称、镜像、状态、CPU/内存/网络/块设备 IO |
+| `compromise` | 失陷分析：风险等级、评分、发现线索、网络连接、可疑进程（含 TracerPid / LD_PRELOAD）、持久化项、账号、SUID 文件、隐藏进程、服务版本、登录摘要 |
 | `disks` | 文件系统、挂载点、容量、已用、使用率 |
 | `conclusion` | 中文最终结论 |
 | `ai_report` | 可粘贴给 AI 分析的 Markdown 详细报告（含结论、JSON 数据和补充命令输出） |
